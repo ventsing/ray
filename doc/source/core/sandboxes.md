@@ -974,6 +974,47 @@ Ray picks a sandbox's CPUs under a file lock in `/tmp/ray/sandbox` and records t
 A CPU limit caps what a sandbox uses but doesn't reserve CPU time for it. Other work on the node still affects how long a task takes, so resource limits don't guarantee a wall-clock deadline.
 :::
 
+### Overcommit CPU in a sandbox pool
+
+Run one {class}`~ray.experimental.sandbox.SandboxPool` actor per executor cgroup
+to run more sandboxes when CPU contention is low. The actor manages multiple sandboxes
+and reserves Ray resources once. Each sandbox keeps its own CPU and memory limits.
+
+Configure the pool with a CPU budget, a memory budget, and the path to the
+enclosing executor cgroup's `cpu.pressure` file. The executor cgroup must contain
+the sandbox cgroups. Size the budgets within the enclosing cgroup's resource
+limits and leave headroom for the executor. Set up the writable child subtree
+as described in [Enforce resource limits](#enforce-resource-limits).
+
+The pool admits sandboxes above its CPU budget up to the configured multiplier
+while the cgroup's 10-second CPU pressure average is below the threshold. High
+or unavailable CPU pressure returns admission to the base budget. Existing
+sandboxes continue running. The sum of sandbox memory limits always counts
+against the memory budget. When admission fails, your caller can queue or
+retry the request. Delete each sandbox when you finish to release its budget.
+
+```python
+import ray
+from ray.experimental.sandbox import SandboxPool
+
+ray.init()
+# Replace this with the cpu.pressure path of your executor cgroup.
+pool = ray.remote(SandboxPool).options(num_cpus=4, max_concurrency=8).remote(
+    cpu_budget=4,
+    memory_budget="4Gi",
+    cpu_pressure_path="/sys/fs/cgroup/cpu.pressure",
+    cpu_overcommit_ratio=2,
+)
+sandbox_id = ray.get(
+    pool.create.remote("python:3.12-slim", cpu=1, memory="512Mi")
+)
+try:
+    result = ray.get(pool.exec.remote(sandbox_id, ["python", "--version"]))
+    print(result.stdout)
+finally:
+    ray.get(pool.delete.remote(sandbox_id))
+```
+
 ## HTTP API service
 
 Ray Sandbox ships an experimental REST API service so you can manage sandboxes from outside the Ray cluster with nothing but an HTTP client and a bearer token. The service is a FastAPI app on Ray Serve (`ray.experimental.sandbox.http`). Each sandbox is held by a named, detached actor, so the service itself is stateless and its replicas can scale or restart without losing sandboxes.

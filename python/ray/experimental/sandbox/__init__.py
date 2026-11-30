@@ -32,6 +32,7 @@ from ray.experimental.sandbox.image_manager import (
     ImageManager,
     get_default_oci_spec,
 )
+from ray.experimental.sandbox.pool import SandboxPool
 from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.experimental.sandbox.sandbox import Sandbox
 from ray.util.annotations import PublicAPI
@@ -254,6 +255,7 @@ __all__ = [
     "DOCKER_DEFAULT_CAPABILITIES",
     "Sandbox",
     "SandboxRuntime",
+    "SandboxPool",
     "BaseImageManager",
     "ImageManager",
     "get_default_oci_spec",

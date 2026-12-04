@@ -141,6 +141,24 @@ _STATE_POLL_MIN_SECONDS = 0.002
 _STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
 
+# `runsc state` is a Go process: 5.2 ms median here, more than a tenth of a hot
+# create. Eight concurrent creates of one image spawned 22 of them per second
+# for a handful of containers -- the same answer asked separately by every
+# waiting create. `runsc list --format json` answers for *every* container
+# under the same root in one spawn (8.8 ms for 21 containers), so a create that
+# finds others waiting joins one list instead of spawning its own state.
+#
+# A lone create keeps the cheaper single `state`: list is slower than state, so
+# batching would only lose there. The grace period is how a create finds out
+# which case it is in: it takes the batch role, waits _STATE_BATCH_GRACE_SECONDS
+# for company, and runs `state` alone if none shows up.
+_STATE_CACHE_SECONDS = 0.004
+_STATE_BATCH_GRACE = 0.0006
+_STATE_RESULT_CACHE: Dict[Any, Tuple[float, Dict[str, str]]] = {}
+_STATE_INFLIGHT: Dict[Any, threading.Event] = {}
+_STATE_WAITERS: Dict[Any, int] = {}
+_STATE_LOCK = threading.Lock()
+
 # network="public" gives each sandbox a private user+network namespace pair
 # bridged by slirp4netns user-mode networking, the rootless-container shape:
 # a holder process (`unshare --user --map-root-user --net`) pins the
@@ -247,6 +265,107 @@ class _RestoreImage(NamedTuple):
     background: bool = False
     # Read the image with O_DIRECT.
     direct: bool = False
+
+
+def _query_container_status(
+    base_args: List[str],
+    sandbox_id: str,
+    timeout: float,
+    poll_delay: float,
+) -> Optional[str]:
+    """Return the container's runsc status, or None if runsc has none yet.
+
+    Every waiting create used to spawn its own `runsc state`. They all ask the
+    same Go process family the same question about containers under one root,
+    so concurrent askers share a single `runsc list --format json` instead
+    (one spawn, every container). A create with no company keeps the cheaper
+    single `state` spawn.
+
+    Results are cached for _STATE_CACHE_SECONDS so a poll loop does not spawn
+    once per millisecond while the container is still booting.
+    """
+    key = tuple(base_args)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        cached = _STATE_RESULT_CACHE.get(key)
+        if cached is not None and now - cached[0] <= _STATE_CACHE_SECONDS:
+            return cached[1].get(sandbox_id)
+        inflight = _STATE_INFLIGHT.get(key)
+        if inflight is not None:
+            _STATE_WAITERS[key] = _STATE_WAITERS.get(key, 0) + 1
+    if inflight is not None:
+        # Someone is already asking: wait for their answer instead of spawning.
+        inflight.wait(timeout=min(0.05, max(poll_delay, 0.005)))
+        with _STATE_LOCK:
+            _STATE_WAITERS[key] = max(0, _STATE_WAITERS.get(key, 1) - 1)
+            cached = _STATE_RESULT_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] <= _STATE_CACHE_SECONDS:
+            return cached[1].get(sandbox_id)
+        return None
+
+    event = threading.Event()
+    with _STATE_LOCK:
+        _STATE_INFLIGHT[key] = event
+        _STATE_WAITERS[key] = 0
+    try:
+        # Give a burst of concurrent creates a moment to show up: on its own a
+        # create pays _STATE_BATCH_GRACE to find out it is alone, which is far
+        # less than a wasted `list` costs when eight creates are polling.
+        if _STATE_BATCH_GRACE > 0:
+            time.sleep(_STATE_BATCH_GRACE)
+        with _STATE_LOCK:
+            company = _STATE_WAITERS.get(key, 0)
+        statuses: Dict[str, str] = {}
+        # `batch_ok` 记录"这批答案本身可信"，和"答案里恰好没有这个容器"是两件事：
+        # 前者失败时必须回落到单查，否则这一轮等于什么都没问 —— 并发场景下批量查询
+        # 偶发失败会让 create 一路空转到超时（实测 30 s 后 SandboxTimeoutError）。
+        batch_ok = False
+        try:
+            if company:
+                listed = subprocess.run(
+                    base_args + ["list", "--format", "json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(1.0, timeout),
+                    env=runsc_env(),
+                )
+                if listed.returncode == 0:
+                    try:
+                        for item in json.loads(listed.stdout or "[]"):
+                            if isinstance(item, dict) and "id" in item:
+                                statuses[str(item["id"])] = str(item.get("status"))
+                        batch_ok = True
+                    except ValueError:
+                        batch_ok = False
+        except subprocess.TimeoutExpired:
+            batch_ok = False
+        if not batch_ok:
+            # Single query: either nobody to share with (a lone create is
+            # cheaper with `state`), or the shared query itself failed.
+            single = subprocess.run(
+                base_args + ["state", sandbox_id],
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, timeout),
+                env=runsc_env(),
+            )
+            if single.returncode == 0:
+                try:
+                    payload = json.loads(single.stdout or "{}")
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("status"):
+                    statuses[sandbox_id] = str(payload["status"])
+        with _STATE_LOCK:
+            _STATE_RESULT_CACHE[key] = (time.monotonic(), statuses)
+        return statuses.get(sandbox_id)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        with _STATE_LOCK:
+            _STATE_INFLIGHT.pop(key, None)
+            _STATE_WAITERS.pop(key, None)
+        event.set()
 
 
 @functools.lru_cache(maxsize=None)
@@ -1061,31 +1180,20 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     )
 
                 delay = _START_POLL_SECONDS
-                res = None
                 if os.path.exists(pid_file):
-                    state_args = self._runsc_base_args(config) + ["state", sandbox_id]
-                    try:
-                        # A wedged runsc mustn't hold the create past its
-                        # deadline, which the check below then enforces.
-                        res = subprocess.run(
-                            state_args,
-                            capture_output=True,
-                            text=True,
-                            timeout=max(1.0, timeout - (time.time() - start_time)),
-                            env=runsc_env(),
-                        )
-                    except subprocess.TimeoutExpired:
-                        res = None
+                    # A wedged runsc mustn't hold the create past its deadline,
+                    # which the check below then enforces. Concurrent creates
+                    # share one `runsc list` instead of one `state` each.
+                    status = _query_container_status(
+                        self._runsc_base_args(config),
+                        sandbox_id,
+                        timeout=max(1.0, timeout - (time.time() - start_time)),
+                        poll_delay=state_delay,
+                    )
                     delay = state_delay
                     state_polls += 1
                     if state_polls >= _STATE_POLLS_AT_MIN:
                         state_delay = min(state_delay * 2, state_poll_max)
-                if res is not None and res.returncode == 0:
-                    try:
-                        state_data = json.loads(res.stdout)
-                    except ValueError:
-                        state_data = {}
-                    status = state_data.get("status")
                     if status == "running":
                         if cgroup is not None:
                             try:

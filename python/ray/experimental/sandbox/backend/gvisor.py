@@ -124,10 +124,21 @@ def runsc_env() -> Dict[str, str]:
 # `runsc run --pid-file` (and `runsc restore`) writes this file once the
 # container exists. The start loop stats it every _START_POLL_SECONDS and
 # asks `runsc state` (a Go process per call) whether the container runs only
-# after that, every _STATE_POLL_SECONDS: a create returns soon after its boot
-# without spending the CPU a burst of boots needs on `runsc state` processes.
+# after that: a create returns soon after its boot without spending the CPU a
+# burst of boots needs on `runsc state` processes.
+#
+# A stat costs microseconds, but on a hot image a boot is over in tens of
+# milliseconds, so polling it fine is what makes a create return promptly: at
+# 10 ms a create waited up to a full poll interval past its boot.
 _PID_FILE = "sandbox.pid"
-_START_POLL_SECONDS = 0.01
+_START_POLL_SECONDS = 0.002
+# The first _STATE_POLLS_AT_MIN `runsc state` checks run this close together,
+# which covers a boot that is already most of the way through, and the delay
+# then doubles up to _STATE_POLL_SECONDS. A create's boot is over after a few
+# checks, so it pays no backoff; a boot that hangs costs a stream of processes
+# no denser than _STATE_POLL_SECONDS apart.
+_STATE_POLL_MIN_SECONDS = 0.002
+_STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
 
 # network="public" gives each sandbox a private user+network namespace pair
@@ -1026,10 +1037,17 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         pid_file = os.path.join(root_dir, _PID_FILE)
         action = "restore" if restore is not None else "start"
         # A restore is expected to come up in milliseconds, so once its pid
-        # file exists, poll `runsc state` as often as for the file itself.
-        state_poll_seconds = (
+        # file exists, poll `runsc state` as often as for the file itself. A
+        # start begins at _STATE_POLL_MIN_SECONDS and backs off from there
+        # once _STATE_POLLS_AT_MIN checks have gone by without it.
+        state_poll_min = (
+            _START_POLL_SECONDS if restore is not None else _STATE_POLL_MIN_SECONDS
+        )
+        state_poll_max = (
             _START_POLL_SECONDS if restore is not None else _STATE_POLL_SECONDS
         )
+        state_delay = state_poll_min
+        state_polls = 0
 
         def stderr_text() -> str:
             stderr_file.seek(0)
@@ -1058,7 +1076,10 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                         )
                     except subprocess.TimeoutExpired:
                         res = None
-                    delay = state_poll_seconds
+                    delay = state_delay
+                    state_polls += 1
+                    if state_polls >= _STATE_POLLS_AT_MIN:
+                        state_delay = min(state_delay * 2, state_poll_max)
                 if res is not None and res.returncode == 0:
                     try:
                         state_data = json.loads(res.stdout)

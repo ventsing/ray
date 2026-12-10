@@ -10,6 +10,7 @@ when it deletes the sandbox or reclaims the bundle of an owner that died.
 import math
 import os
 import shlex
+import shutil
 import re
 import sys
 import time
@@ -149,7 +150,13 @@ def _shell_launcher(
     if oom_score_adj is not None:
         steps.append(f"echo {int(oom_score_adj)} > /proc/self/oom_score_adj || exit 1")
     script = "; ".join(steps) + '; exec "$@"'
-    return ["sh", "-c", script, "sh", *command]
+    # taskset sets the affinity and execs, so the workload keeps this pid and
+    # the affinity it was given — the same effect as the launcher's
+    # sched_setaffinity, without a Python interpreter start.
+    prefix: List[str] = []
+    if cgroup is not None and cgroup.affinity:
+        prefix = ["taskset", "-c", _cpu_list(set(cgroup.affinity))]
+    return ["sh", "-c", script, "sh", *prefix, *command]
 
 
 def wrap_command(
@@ -169,10 +176,13 @@ def wrap_command(
     """
     if cgroup is None and oom_score_adj is None:
         return command
-    # sched_setaffinity needs the Python launcher; everything else a shell does.
-    if not (cgroup is not None and cgroup.affinity):
-        if os.environ.get("RAY_SANDBOX_CGROUP_LAUNCHER") != "python":
-            return _shell_launcher(command, cgroup, oom_score_adj)
+    # A shell does all three steps, affinity included, as long as taskset is
+    # there; without it the affinity case falls back to the Python launcher.
+    needs_affinity = bool(cgroup is not None and cgroup.affinity)
+    if os.environ.get("RAY_SANDBOX_CGROUP_LAUNCHER") != "python" and (
+        not needs_affinity or shutil.which("taskset")
+    ):
+        return _shell_launcher(command, cgroup, oom_score_adj)
     launcher = Path(__file__).with_name("cgroup_launcher.py")
     args = [
         sys.executable,

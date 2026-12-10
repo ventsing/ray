@@ -1184,6 +1184,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
                 delay = _START_POLL_SECONDS
                 if os.path.exists(pid_file):
+                    asked_at = time.time() - start_time
                     if state_polls == 0 and restore is None:
                         # 第一次问之前：等到"最近最快的那次 create 已经 running"
                         # 的时刻。每次问要起一个 2.7ms 的 runsc 进程，提前问只是
@@ -1208,7 +1209,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                         state_delay = min(state_delay * 2, state_poll_max)
                     if status == "running":
                         if restore is None:
-                            self._note_readiness(time.time() - start_time)
+                            # 记"开始问"的时刻：问本身要 ~3ms，等得越久记的越晚，
+                            # 目标会跟着等待一起往后涨（实测把 p50 从 41ms 推到 108ms）。
+                            self._note_readiness(asked_at)
                         if cgroup is not None:
                             try:
                                 cgroup.verify(proc.pid)
@@ -2356,18 +2359,21 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
         A create reaches 'running' ~15.5 ms after `runsc run` is spawned
         (measured: pid_file at 4.0 ms, running at 15.5 ms), and every
-        observation costs a 2.7 ms `runsc state` spawn. Asking before the
+        observation costs a ~3 ms `runsc state` spawn. Asking before the
         container can physically be running only burns spawns: the old loop
-        asked 4-5 times per create, ~20 ms of the 38 ms launch.
+        asked 3-5 times per create.
 
-        Waiting until the fastest recent create was ready turns that into one
-        question. The floor is deliberately the *minimum* of the window, so a
-        slow create is never waited past: it just falls back to polling.
+        The target is the *minimum* of recent observations, so a slow create is
+        never waited past — it just falls back to polling. Two guards keep the
+        estimate from inflating itself: a sample is the moment the question was
+        *asked* (waiting longer must not push the target later), and the wait
+        never exceeds 70% of the target (one slow outlier can't pin it).
         """
         samples = self._readiness_samples
-        if not samples:
+        if len(samples) < 3:
             return 0.0
-        return max(0.0, min(samples) - elapsed)
+        target = min(samples)
+        return max(0.0, min(target - elapsed, 0.7 * target))
 
     def _runsc_base_args(self, config: SandboxConfig) -> List[str]:
         """Build the runsc global flags shared by run/exec/kill/delete."""

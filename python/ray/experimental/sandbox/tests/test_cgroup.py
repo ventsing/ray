@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -258,6 +259,22 @@ def test_shell_launcher_joins_the_cgroup_and_execs(tmp_path: Path) -> None:
     assert score == "1000"
     # exec 保持了同一个 pid，所以 cgroup.procs 里写的就是工作负载自己。
     assert (tmp_path / "cgroup.procs").read_text().strip() == pid
+
+
+def test_shell_launcher_sets_affinity_with_taskset(tmp_path: Path) -> None:
+    """有亲和性时用 taskset（没有 taskset 才回落 Python 启动器）。"""
+    if shutil.which("taskset") is None:
+        pytest.skip("taskset is not installed")
+    group = cgroup.SandboxCgroup(tmp_path, {}, [0, 1])
+    command = cgroup.wrap_command(["workload"], group)
+    assert command[0] == "sh"
+    assert command[4:7] == ["taskset", "-c", "0,1"], command
+    result = subprocess.run(
+        [*command[:4], sys.executable, "-c",
+         "import os; print(sorted(os.sched_getaffinity(0)))"],
+        capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() in ("[0, 1]", "[0]", "[1]")
 
 
 def test_shell_launcher_refuses_to_exec_when_the_cgroup_is_unwritable(

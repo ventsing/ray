@@ -1310,6 +1310,12 @@ def pull_and_extract_container_image(
                     or os.path.getmtime(marker_path) >= os.path.getmtime(image)
                 ):
                     _drop_stale_rootfs_tree(target_dir)
+                    # 死钉必须在这里也清掉：这条"缓存有效"的早退分支原来从不碰
+                    # `.users`，于是一个主人早已不在的钉会一直挂在这个镜像上，
+                    # 镜像永远"有人在用"、永远驱逐不掉（实测 verify_imgpin P5：
+                    # 建池成功但死钉仍在）。清钉只删"能证明主人已死"的标记，
+                    # 活钉不动，所以对正在跑的沙箱没有影响。
+                    _prune_stale_users(target_dir)
                     return _finish()
 
             if _has_users(target_dir):
@@ -1356,6 +1362,9 @@ def pull_and_extract_container_image(
             # sandbox uses the image. The old image moves aside and the new one
             # takes its name before the old one is deleted, so a crash during
             # the delete leaves the new image in place.
+            # 搬运旧钉之前先判活：`_mark_image_in_use` 会把钉改写成**当前进程**的
+            # pid，等于给死钉伪造一条活记录 —— 比留着死钉更糟。
+            _prune_stale_users(target_dir)
             try:
                 users = os.listdir(os.path.join(target_dir, _USERS_SUBDIR))
             except OSError:

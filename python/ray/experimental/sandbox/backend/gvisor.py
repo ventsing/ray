@@ -700,6 +700,9 @@ class GVisorSandboxBackend(BaseSandboxBackend):
     def __init__(self, image_manager: Optional[BaseImageManager] = None):
         super().__init__(image_manager=image_manager)
         self._sandbox_metadata: Dict[str, Dict] = {}
+        # 最近几次 create 从起 runsc 到 state=running 的耗时（秒），用来决定
+        # 下一次"第一次问 state"该等到什么时候。见 _note_readiness。
+        self._readiness_samples: List[float] = []
         # The node's default resolvers (RAY_SANDBOX_DEFAULT_DNS) that a
         # sandbox of this backend has reached.
         self._reachable_node_dns: Set[Tuple[str, ...]] = set()
@@ -1181,6 +1184,15 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
                 delay = _START_POLL_SECONDS
                 if os.path.exists(pid_file):
+                    if state_polls == 0 and restore is None:
+                        # 第一次问之前：等到"最近最快的那次 create 已经 running"
+                        # 的时刻。每次问要起一个 2.7ms 的 runsc 进程，提前问只是
+                        # 白起进程（实测 4ms 出 pid_file、15.5ms 才 running）。
+                        wait = self._readiness_wait(time.time() - start_time)
+                        if wait > 0:
+                            time.sleep(
+                                min(wait, max(0.0, timeout - (time.time() - start_time)))
+                            )
                     # A wedged runsc mustn't hold the create past its deadline,
                     # which the check below then enforces. Concurrent creates
                     # share one `runsc list` instead of one `state` each.
@@ -1195,6 +1207,8 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     if state_polls >= _STATE_POLLS_AT_MIN:
                         state_delay = min(state_delay * 2, state_poll_max)
                     if status == "running":
+                        if restore is None:
+                            self._note_readiness(time.time() - start_time)
                         if cgroup is not None:
                             try:
                                 cgroup.verify(proc.pid)
@@ -2323,6 +2337,37 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         if os.path.isfile(saved_hosts):
             shutil.copy2(saved_hosts, os.path.join(root_dir, "hosts"))
         return image_dir, container_cwd, rootfs_overlay
+
+    _READINESS_WINDOW = 8
+
+    def _note_readiness(self, observed: float) -> None:
+        """Remember how long a create took to reach 'running'.
+
+        Only the fast end of the window is used (see _readiness_wait): sleeping
+        past the real moment costs latency, asking early only costs one spawn.
+        """
+        samples = self._readiness_samples
+        samples.append(observed)
+        if len(samples) > self._READINESS_WINDOW:
+            del samples[0]
+
+    def _readiness_wait(self, elapsed: float) -> float:
+        """How long to wait before the first `runsc state` of a create.
+
+        A create reaches 'running' ~15.5 ms after `runsc run` is spawned
+        (measured: pid_file at 4.0 ms, running at 15.5 ms), and every
+        observation costs a 2.7 ms `runsc state` spawn. Asking before the
+        container can physically be running only burns spawns: the old loop
+        asked 4-5 times per create, ~20 ms of the 38 ms launch.
+
+        Waiting until the fastest recent create was ready turns that into one
+        question. The floor is deliberately the *minimum* of the window, so a
+        slow create is never waited past: it just falls back to polling.
+        """
+        samples = self._readiness_samples
+        if not samples:
+            return 0.0
+        return max(0.0, min(samples) - elapsed)
 
     def _runsc_base_args(self, config: SandboxConfig) -> List[str]:
         """Build the runsc global flags shared by run/exec/kill/delete."""

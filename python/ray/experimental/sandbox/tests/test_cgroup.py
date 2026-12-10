@@ -193,6 +193,9 @@ def test_launcher_sets_oom_priority_before_exec(
     score = tmp_path / "oom_score_adj"
     score.write_text("-1000")
     (tmp_path / "cgroup.procs").write_text("")
+    # 这两个测试直接驱动 cgroup_launcher.main()，所以显式要求 Python 启动器；
+    # 默认路径现在是一个 shell（见 test_shell_launcher_joins_the_cgroup）。
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_LAUNCHER", "python")
     group = cgroup.SandboxCgroup(tmp_path, {}, [0, 1]) if limited else None
     command = cgroup.wrap_command(["workload"], group, oom_score_adj=0)
     original_open = open
@@ -223,6 +226,7 @@ def test_launcher_sets_oom_priority_before_exec(
 def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_LAUNCHER", "python")
     command = cgroup.wrap_command(["workload"], oom_score_adj=0)
     execute = Mock()
     monkeypatch.setattr(sys, "argv", command[2:])
@@ -233,6 +237,37 @@ def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     with pytest.raises(PermissionError, match="OOM priority denied"):
         cgroup_launcher.main()
     execute.assert_not_called()
+
+
+def test_shell_launcher_joins_the_cgroup_and_execs(tmp_path: Path) -> None:
+    """默认启动器是 shell：进 cgroup、设 oom、exec，代价约 1ms（原来一次 Python 启动）。"""
+    (tmp_path / "cgroup.procs").write_text("")
+    group = cgroup.SandboxCgroup(tmp_path, {}, [])
+    command = cgroup.wrap_command(
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.getpid(), open('/proc/self/oom_score_adj').read().strip())",
+        ],
+        group,
+        oom_score_adj=1000,
+    )
+    assert command[0] == "sh", command
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    pid, score = result.stdout.split()
+    assert score == "1000"
+    # exec 保持了同一个 pid，所以 cgroup.procs 里写的就是工作负载自己。
+    assert (tmp_path / "cgroup.procs").read_text().strip() == pid
+
+
+def test_shell_launcher_refuses_to_exec_when_the_cgroup_is_unwritable(
+    tmp_path: Path,
+) -> None:
+    group = cgroup.SandboxCgroup(tmp_path / "missing", {}, [])
+    command = cgroup.wrap_command([sys.executable, "-c", "print('ran')"], group)
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "ran" not in result.stdout
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Needs Linux OOM scores")

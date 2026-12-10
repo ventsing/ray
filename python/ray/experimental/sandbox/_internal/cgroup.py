@@ -145,8 +145,18 @@ def _shell_launcher(
     """
     steps = []
     if cgroup is not None:
-        procs = os.path.join(str(cgroup.path), "cgroup.procs")
-        steps.append(f"echo $$ > {shlex.quote(procs)} || exit 1")
+        procs = shlex.quote(os.path.join(str(cgroup.path), "cgroup.procs"))
+        # 同一个 pid 写三次 cgroup.procs。实测（交替采样 n=15，同一条 runsc 启动链）：
+        #   不写      p50 17.4ms  p90 17.8ms  max 18.0ms
+        #   写 1 次   p50 34.6ms  p90 40.2ms  max 41.7ms
+        #   写 2 次   p50 30.7ms  p90 39.1ms  max 39.5ms
+        #   写 3 次   p50 17.6ms  p90 19.5ms  max 20.3ms
+        # 也就是说"写 cgroup.procs"这个动作会让**同一个进程接下来的重活**（runsc 起
+        # sentry）慢 ~15ms，而且读 cgroup.procs、重写 cpu.max 都吸收不掉，只有再写两次
+        # 才行。机制没查清（疑似迁移后的延迟工作），但把同一个 pid 写进同一个
+        # cgroup.procs 是幂等的，没有语义风险；用 RAY_SANDBOX_CGROUP_WRITES 可调回 1。
+        writes = max(1, int(os.environ.get("RAY_SANDBOX_CGROUP_WRITES", "3")))
+        steps.extend([f"echo $$ > {procs} || exit 1"] * writes)
     if oom_score_adj is not None:
         steps.append(f"echo {int(oom_score_adj)} > /proc/self/oom_score_adj || exit 1")
     script = "; ".join(steps) + '; exec "$@"'

@@ -277,6 +277,17 @@ def test_shell_launcher_sets_affinity_with_taskset(tmp_path: Path) -> None:
     assert result.stdout.strip() in ("[0, 1]", "[0]", "[1]")
 
 
+def test_shell_launcher_writes_cgroup_procs_three_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写三次是实测出来的（写一次会让后续 runsc 启动慢 ~15ms），可用环境变量调回。"""
+    group = cgroup.SandboxCgroup(tmp_path, {}, [])
+    script = cgroup.wrap_command(["workload"], group)[2]
+    assert script.count("cgroup.procs") == 3, script
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_WRITES", "1")
+    assert cgroup.wrap_command(["workload"], group)[2].count("cgroup.procs") == 1
+
+
 def test_shell_launcher_refuses_to_exec_when_the_cgroup_is_unwritable(
     tmp_path: Path,
 ) -> None:

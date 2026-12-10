@@ -137,6 +137,10 @@ _START_POLL_SECONDS = 0.002
 # then doubles up to _STATE_POLL_SECONDS. A create's boot is over after a few
 # checks, so it pays no backoff; a boot that hangs costs a stream of processes
 # no denser than _STATE_POLL_SECONDS apart.
+# 把第一次 `runsc state` 推迟到"预计已就绪"的时刻。实测（池内 12 次 A/B，两轮）收益
+# 落在噪声里：33.7 vs 37.4ms、36.2 vs 33.4ms —— 一次 `runsc state` 只要 3ms，而就绪
+# 时刻本身抖动 19~39ms，推迟既可能省两次查询，也可能白等。所以默认关掉，留开关。
+_READINESS_WAIT = os.environ.get("RAY_SANDBOX_READINESS_WAIT") == "1"
 _STATE_POLL_MIN_SECONDS = 0.002
 _STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
@@ -2369,6 +2373,8 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         *asked* (waiting longer must not push the target later), and the wait
         never exceeds 70% of the target (one slow outlier can't pin it).
         """
+        if not _READINESS_WAIT:
+            return 0.0
         samples = self._readiness_samples
         if len(samples) < 3:
             return 0.0

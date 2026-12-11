@@ -142,6 +142,13 @@ _START_POLL_SECONDS = 0.002
 # 启动器改成"写三次 cgroup.procs"之后分布收紧到 16.5~20.3ms，推迟才稳定划算。
 # RAY_SANDBOX_READINESS_WAIT=0 可以关掉。
 _READINESS_WAIT = os.environ.get("RAY_SANDBOX_READINESS_WAIT", "1") != "0"
+# **默认关闭，因为它改变就绪语义**：pid_file 一出现就返回，不再等 `runsc state`
+# 报 running。实测（池内交替采样 n=15）创建 p50 36.7ms → 11.0ms，而且"创建 + 紧接着
+# 第一个 exec"的合计 p50 也从 41.8ms 降到 21.9ms —— 轮询时白起的 `runsc state` 进程
+# （每个 ~3ms）比让 exec 自己去等更贵。风险是 create 返回时沙箱可能还没 running：
+# 紧接着 exec 15/15 成功，但"create 之后立刻查状态/健康检查"会看到未就绪。
+# 只有接受这个语义变化时才打开。
+_EARLY_READY = os.environ.get("RAY_SANDBOX_EARLY_READY") == "1"
 _STATE_POLL_MIN_SECONDS = 0.002
 _STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
@@ -1189,6 +1196,17 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
                 delay = _START_POLL_SECONDS
                 if os.path.exists(pid_file):
+                    if _EARLY_READY and restore is None:
+                        # pid_file 出现即视为就绪：runsc 已经把容器进程建起来了，
+                        # 剩下的等待交给调用方的第一个 exec（它等得比我们轮询便宜）。
+                        if cgroup is not None:
+                            try:
+                                cgroup.verify(proc.pid)
+                            except Exception as err:
+                                raise SandboxCreationError(
+                                    f"Sandbox resource verification failed: {err}"
+                                ) from err
+                        break
                     asked_at = time.time() - start_time
                     if state_polls == 0 and restore is None:
                         # 第一次问之前：等到"最近最快的那次 create 已经 running"

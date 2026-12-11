@@ -44,6 +44,7 @@ class SandboxPool:
         cpu_pressure_path: str,
         cpu_overcommit_ratio: float = 2.0,
         cpu_pressure_threshold: float = 10.0,
+        early_ready: bool = False,
     ) -> None:
         if not math.isfinite(cpu_budget) or cpu_budget <= 0:
             raise ValueError("cpu_budget must be finite and positive")
@@ -62,7 +63,7 @@ class SandboxPool:
         self._cpu_pressure_path = Path(cpu_pressure_path)
         self._cpu_overcommit_ratio = cpu_overcommit_ratio
         self._cpu_pressure_threshold = cpu_pressure_threshold
-        self._runtime = SandboxRuntime()
+        self._runtime = SandboxRuntime(early_ready=early_ready)
         self._lock = threading.Lock()
         self._allocations: Dict[object, Tuple[float, int]] = {}
 

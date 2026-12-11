@@ -709,7 +709,11 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
 class GVisorSandboxBackend(BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
 
-    def __init__(self, image_manager: Optional[BaseImageManager] = None):
+    def __init__(self, image_manager: Optional[BaseImageManager] = None,
+                 early_ready: bool = False):
+        # early_ready：pid_file 出现即返回，不再等 state=running。默认关（见
+        # _EARLY_READY 的说明）；环境变量是给"改不了构造参数"的场景留的。
+        self._early_ready = early_ready or _EARLY_READY
         super().__init__(image_manager=image_manager)
         self._sandbox_metadata: Dict[str, Dict] = {}
         # 最近几次 create 从起 runsc 到 state=running 的耗时（秒），用来决定
@@ -1196,7 +1200,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
                 delay = _START_POLL_SECONDS
                 if os.path.exists(pid_file):
-                    if _EARLY_READY and restore is None:
+                    if self._early_ready and restore is None:
                         # pid_file 出现即视为就绪：runsc 已经把容器进程建起来了，
                         # 剩下的等待交给调用方的第一个 exec（它等得比我们轮询便宜）。
                         if cgroup is not None:

@@ -25,9 +25,10 @@ from ray.util.annotations import PublicAPI
 class SandboxRuntime:
     """Low-level interface for managing local sandbox runtime environments."""
 
-    def __init__(self):
+    def __init__(self, *, early_ready: bool = False):
         self._image_manager = ImageManager()
-        self._backend = GVisorSandboxBackend(image_manager=self._image_manager)
+        self._backend = GVisorSandboxBackend(image_manager=self._image_manager,
+                                              early_ready=early_ready)
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
     @property

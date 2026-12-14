@@ -1,0 +1,251 @@
+--- a/runsc/cmd/gofer.go
++++ b/runsc/cmd/gofer.go
+@@ -116,6 +116,7 @@
+ 	uid int
+ 	gid int
+ 
++	workspaceDirFD   int
+ 	specFD           int
+ 	mountsFD         int
+ 	goferToHostRPCFD int
+@@ -149,6 +150,7 @@
+ 	f.Var(&g.ioFDs, "io-fds", "list of FDs to connect gofer servers. Follows the same order as --gofer-mount-confs. FDs are only donated if the mount is backed by lisafs.")
+ 	f.Var(&g.mountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured. They must follow this order: root first, then mounts as defined in the spec.")
+ 	f.IntVar(&g.devIoFD, "dev-io-fd", -1, "optional FD to connect /dev gofer server")
++	f.IntVar(&g.workspaceDirFD, "workspace-dir-fd", -1, "directory FD for a single lease workspace")
+ 	f.IntVar(&g.specFD, "spec-fd", -1, "required fd with the container spec")
+ 	f.IntVar(&g.mountsFD, "mounts-fd", -1, "mountsFD is the file descriptor to write list of mounts after they have been resolved (direct paths, no symlinks).")
+ 	f.IntVar(&g.goferToHostRPCFD, "rpc-fd", -1, "gofer-to-host RPC file descriptor.")
+@@ -168,6 +170,16 @@
+ 
+ // Execute implements subcommands.Command.
+ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	if g.workspaceDirFD >= 0 {
++		if g.workspaceDirFD < 3 || len(g.ioFDs) != 1 || g.ioFDs[0] < 3 ||
++			g.ioFDs[0] == g.workspaceDirFD || f.NArg() != 1 || g.specFD >= 0 {
++			return util.Errorf("workspace gofer requires a directory FD and one LISAFS socket")
++		}
++		if err := g.serveWorkspace(); err != nil {
++			return util.Errorf("serving lease workspace: %v", err)
++		}
++		return subcommands.ExitSuccess
++	}
+ 	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 {
+ 		f.Usage()
+ 		return subcommands.ExitUsageError
+@@ -429,6 +441,65 @@
+ 	return g.serve(spec, conf, root, ruid, euid, rgid, egid, groups, canSetGroups)
+ }
+ 
++// serveWorkspace exports a single writable directory on a separate Gofer.
++// A non-recursive detached clone leaves nested host mounts outside the export.
++func (g *Gofer) serveWorkspace() error {
++	if err := fsgofer.OpenProcSelfFD("/proc/self/fd"); err != nil {
++		return err
++	}
++	caps, err := sandboxsetup.ResolveThreadCaps(goferCaps, nil)
++	if err != nil {
++		return err
++	}
++	mountFD, err := unix.OpenTree(g.workspaceDirFD, "", unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_EMPTY_PATH)
++	unix.Close(g.workspaceDirFD)
++	if err != nil {
++		return fmt.Errorf("cloning workspace mount: %w", err)
++	}
++	defer unix.Close(mountFD)
++	if err := unix.Fchdir(mountFD); err != nil {
++		return err
++	}
++	if err := unix.Chroot("."); err != nil {
++		return err
++	}
++	if err := unix.Chdir("/"); err != nil {
++		return err
++	}
++	if err := caps.Apply(nil); err != nil {
++		return err
++	}
++	unix.Umask(0)
++
++	socket, err := unet.NewSocket(g.ioFDs[0])
++	if err != nil {
++		return err
++	}
++	server := lisafs.NewServer()
++	defer server.Destroy()
++	conn, err := server.CreateConnection(socket, "/", fsgofer.ConnectionOpts(false), fsgofer.NewConnectionImpl(&fsgofer.Config{
++		RUID: unix.Getuid(),
++		EUID: unix.Geteuid(),
++		RGID: unix.Getgid(),
++		EGID: unix.Getegid(),
++	}))
++	if err != nil {
++		socket.Close()
++		return err
++	}
++	if err := filter.Install(filter.Options{
++		HostFS:     filter.HostFSReadWrite,
++		ProcSelfFD: uint32(fsgofer.ProcSelfFD()),
++		CgoEnabled: config.CgoEnabled,
++	}); err != nil {
++		socket.Close()
++		return err
++	}
++	server.StartConnection(conn)
++	server.Wait()
++	return nil
++}
++
+ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, root string, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
+ 	type connectionConfig struct {
+ 		sock      *unet.Socket
+--- a/runsc/cmd/BUILD
++++ b/runsc/cmd/BUILD
+@@ -48,6 +48,7 @@
+         "update.go",
+         "usage.go",
+         "wait.go",
++        "workspace_mount.go",
+         "write_control.go",
+     ],
+     force_add_state_pkg = True,
+--- a/runsc/sandbox/sandbox.go
++++ b/runsc/sandbox/sandbox.go
+@@ -49,6 +49,7 @@
+ 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
+ 	"gvisor.dev/gvisor/pkg/pinring"
+ 	"gvisor.dev/gvisor/pkg/prometheus"
++	"gvisor.dev/gvisor/pkg/sentry/control"
+ 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+ 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+ 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
+@@ -3449,6 +3450,18 @@
+ 	return s.call(sentryapi.ContMgrDrainDentryCache, &args, nil)
+ }
+ 
++// MountWorkspace attaches a scoped LISAFS connection to a started container.
++func (s *Sandbox) MountWorkspace(cid string, file *os.File) error {
++	return s.call("Fs.Mount", &control.MountOpts{
++		ContainerID: cid,
++		Target:      "/workspace",
++		FSType:      "gofer",
++		Flags:       linux.MS_NODEV | linux.MS_NOSUID,
++		Data:        "cache=remote_revalidating",
++		FilePayload: urpc.FilePayload{Files: []*os.File{file}},
++	}, nil)
++}
++
+ // Mount mounts a filesystem in a container.
+ func (s *Sandbox) Mount(cid, fstype, src, dest string) error {
+ 	var files []*os.File
+--- a/runsc/sandbox/BUILD
++++ b/runsc/sandbox/BUILD
+@@ -33,6 +33,7 @@
+         "//pkg/metric:metric_go_proto",
+         "//pkg/pinring",
+         "//pkg/prometheus",
++        "//pkg/sentry/control",
+         "//pkg/sentry/control/controlapi",
+         "//pkg/sentry/devices/nvproxy/nvconf",
+         "//pkg/sentry/fscheckpoint",
+--- a/runsc/cli/maincli/maincli.go
++++ b/runsc/cli/maincli/maincli.go
+@@ -62,12 +62,13 @@
+ 		new(cmd.Wait):       userGroup,
+ 
+ 		// Non-OCI user-facing runsc commands.
+-		new(cmd.Do):           userGroup,
+-		new(cmd.FSCheckpoint): userGroup,
+-		new(cmd.PortForward):  userGroup,
+-		new(cmd.Read):         userGroup,
+-		new(cmd.SandboxExec):  userGroup,
+-		new(cmd.Tar):          userGroup,
++		new(cmd.Do):             userGroup,
++		new(cmd.FSCheckpoint):   userGroup,
++		new(cmd.PortForward):    userGroup,
++		new(cmd.Read):           userGroup,
++		new(cmd.SandboxExec):    userGroup,
++		new(cmd.Tar):            userGroup,
++		new(cmd.WorkspaceMount): userGroup,
+ 
+ 		// Helpers.
+ 		new(cmd.Install):     helperGroup,
+--- /dev/null
++++ b/runsc/cmd/workspace_mount.go
+@@ -0,0 +1,76 @@
++// Copyright 2018 The gVisor Authors.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package cmd
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	"github.com/google/subcommands"
++	specs "github.com/opencontainers/runtime-spec/specs-go"
++	"gvisor.dev/gvisor/runsc/cmd/util"
++	"gvisor.dev/gvisor/runsc/config"
++	"gvisor.dev/gvisor/runsc/container"
++	"gvisor.dev/gvisor/runsc/flag"
++)
++
++// WorkspaceMount attaches a per-lease Gofer to a running container.
++type WorkspaceMount struct {
++	containerLoader
++	socketFD int
++}
++
++func (*WorkspaceMount) Name() string { return "workspace-mount" }
++
++func (*WorkspaceMount) Synopsis() string { return "attach a lease workspace to a running container" }
++
++func (*WorkspaceMount) Usage() string { return "workspace-mount --socket-fd <fd> <container id>\n" }
++
++func (m *WorkspaceMount) SetFlags(f *flag.FlagSet) {
++	f.IntVar(&m.socketFD, "socket-fd", -1, "inherited LISAFS connection FD")
++}
++
++func (m *WorkspaceMount) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
++	c, err := m.loadContainer(conf, f, container.LoadOpts{SkipCheck: true, ReadOnly: true})
++	if err != nil {
++		return "", nil, fmt.Errorf("loading container: %w", err)
++	}
++	if c.ID != f.Arg(0) {
++		return "", nil, fmt.Errorf("workspace mount requires the complete container ID")
++	}
++	return c.ID, c.Spec, nil
++}
++
++func (m *WorkspaceMount) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
++	if f.NArg() != 1 || m.socketFD < 3 {
++		f.Usage()
++		return subcommands.ExitUsageError
++	}
++	conf := args[0].(*config.Config)
++	c, err := m.loadContainer(conf, f, container.LoadOpts{SkipCheck: true, ReadOnly: true})
++	if err != nil {
++		return util.Errorf("loading container: %v", err)
++	}
++	if err := c.CheckSandboxRunning(); err != nil {
++		return util.Errorf("container %v", err)
++	}
++	socket := os.NewFile(uintptr(m.socketFD), "workspace-gofer")
++	defer socket.Close()
++	if err := c.Sandbox.MountWorkspace(c.ID, socket); err != nil {
++		return util.Errorf("mounting lease workspace: %v", err)
++	}
++	return subcommands.ExitSuccess
++}

@@ -856,6 +856,11 @@ _IMAGE_CACHE_MAX_BYTES_ENV = "RAY_SANDBOX_IMAGE_CACHE_MAX_BYTES"
 _IMAGE_CACHE_MIN_FREE_BYTES_ENV = "RAY_SANDBOX_IMAGE_CACHE_MIN_FREE_BYTES"
 # Subdirectory of each cached image holding one marker file per live sandbox.
 _USERS_SUBDIR = ".users"
+# The sandbox bundles of this node (the backend's ``_RAY_SANDBOX_DIR``). A marker
+# file left by a process that died without releasing it is not evidence of a
+# user, and only a bundle can say otherwise: a bundled sandbox dir exists for as
+# long as the sandbox does, and a restarted node has none.
+_SANDBOX_BUNDLE_DIR = os.path.join(tempfile.gettempdir(), "ray", "sandbox")
 
 
 def image_cache_max_bytes(images_dir: str) -> int:
@@ -925,17 +930,100 @@ def _free_bytes(path: str) -> Optional[int]:
         return None
 
 
+def _boot_id() -> str:
+    """This boot's identifier, or "" when the kernel doesn't expose one."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _proc_start_ticks(pid: int) -> Optional[int]:
+    """Field 22 (starttime) of ``/proc/<pid>/stat``, or None if it's gone.
+
+    Together with the pid it identifies a process across pids being reused.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    # ``comm`` can hold spaces and parentheses, so fields resume after the last
+    # ')' and field 22 is the 20th of those. A zombie still has a /proc entry,
+    # and its starttime still matches, so a pid that only outlives its process
+    # as one must not read as running.
+    try:
+        rest = data[data.rindex(b")") + 2 :].split()
+        if rest[0] == b"Z":
+            return None
+        return int(rest[19])
+    except (ValueError, IndexError):
+        return None
+
+
 def _mark_image_in_use(image_dir: str, instance_id: str) -> None:
     """Record ``instance_id`` as a live user of the cached image.
 
     Called by ``pull_and_extract_container_image`` while it holds the
     image's lock, so eviction (which re-checks users under the same lock)
     can never remove an image between its pull and its first use.
+
+    The record names the process that took it, so a marker left behind by a
+    crash (or by a node restart that wiped /tmp) can be told from a live one
+    instead of pinning the image forever.
     """
     users_dir = os.path.join(image_dir, _USERS_SUBDIR)
     os.makedirs(users_dir, exist_ok=True)
-    with open(os.path.join(users_dir, instance_id), "w", encoding="utf-8"):
-        pass
+    pid = os.getpid()
+    record = {"pid": pid, "boot": _boot_id(), "start": _proc_start_ticks(pid)}
+    path = os.path.join(users_dir, instance_id)
+    tmp = f"{path}.{pid}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+    os.replace(tmp, path)
+
+
+def _user_is_live(path: str, instance_id: str) -> bool:
+    """Whether a user marker still stands for a live sandbox on this node."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+    except OSError:
+        return False
+    if not text:
+        # A marker from before the owner was written: the sandbox's bundle is
+        # the only evidence left, and a restarted node has none.
+        return os.path.isdir(os.path.join(_SANDBOX_BUNDLE_DIR, instance_id))
+    try:
+        record = json.loads(text)
+        pid = int(record["pid"])
+        start = record.get("start")
+    except (TypeError, ValueError, KeyError):
+        # Unreadable: assume live rather than evict an image something may use.
+        return True
+    boot = record.get("boot")
+    if boot and boot != _boot_id():
+        return False
+    current = _proc_start_ticks(pid)
+    if current is None:
+        return False
+    return start is None or current == start
+
+
+def _prune_stale_users(image_dir: str) -> None:
+    """Drop user markers whose owner is gone. Call with the image locked."""
+    users_dir = os.path.join(image_dir, _USERS_SUBDIR)
+    try:
+        names = os.listdir(users_dir)
+    except OSError:
+        return
+    for name in names:
+        if not _user_is_live(os.path.join(users_dir, name), name):
+            try:
+                os.remove(os.path.join(users_dir, name))
+            except OSError:
+                pass
 
 
 def _release_image_use(image_dir: str, instance_id: str) -> None:
@@ -947,6 +1035,7 @@ def _release_image_use(image_dir: str, instance_id: str) -> None:
 
 
 def _has_users(image_dir: str) -> bool:
+    _prune_stale_users(image_dir)
     try:
         return bool(os.listdir(os.path.join(image_dir, _USERS_SUBDIR)))
     except OSError:
@@ -1221,6 +1310,12 @@ def pull_and_extract_container_image(
                     or os.path.getmtime(marker_path) >= os.path.getmtime(image)
                 ):
                     _drop_stale_rootfs_tree(target_dir)
+                    # 死钉必须在这里也清掉：这条"缓存有效"的早退分支原来从不碰
+                    # `.users`，于是一个主人早已不在的钉会一直挂在这个镜像上，
+                    # 镜像永远"有人在用"、永远驱逐不掉（实测 verify_imgpin P5：
+                    # 建池成功但死钉仍在）。清钉只删"能证明主人已死"的标记，
+                    # 活钉不动，所以对正在跑的沙箱没有影响。
+                    _prune_stale_users(target_dir)
                     return _finish()
 
             if _has_users(target_dir):
@@ -1267,6 +1362,9 @@ def pull_and_extract_container_image(
             # sandbox uses the image. The old image moves aside and the new one
             # takes its name before the old one is deleted, so a crash during
             # the delete leaves the new image in place.
+            # 搬运旧钉之前先判活：`_mark_image_in_use` 会把钉改写成**当前进程**的
+            # pid，等于给死钉伪造一条活记录 —— 比留着死钉更糟。
+            _prune_stale_users(target_dir)
             try:
                 users = os.listdir(os.path.join(target_dir, _USERS_SUBDIR))
             except OSError:

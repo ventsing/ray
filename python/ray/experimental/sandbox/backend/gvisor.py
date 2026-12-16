@@ -124,11 +124,52 @@ def runsc_env() -> Dict[str, str]:
 # `runsc run --pid-file` (and `runsc restore`) writes this file once the
 # container exists. The start loop stats it every _START_POLL_SECONDS and
 # asks `runsc state` (a Go process per call) whether the container runs only
-# after that, every _STATE_POLL_SECONDS: a create returns soon after its boot
-# without spending the CPU a burst of boots needs on `runsc state` processes.
+# after that: a create returns soon after its boot without spending the CPU a
+# burst of boots needs on `runsc state` processes.
+#
+# A stat costs microseconds, but on a hot image a boot is over in tens of
+# milliseconds, so polling it fine is what makes a create return promptly: at
+# 10 ms a create waited up to a full poll interval past its boot.
 _PID_FILE = "sandbox.pid"
-_START_POLL_SECONDS = 0.01
+_START_POLL_SECONDS = 0.002
+# The first _STATE_POLLS_AT_MIN `runsc state` checks run this close together,
+# which covers a boot that is already most of the way through, and the delay
+# then doubles up to _STATE_POLL_SECONDS. A create's boot is over after a few
+# checks, so it pays no backoff; a boot that hangs costs a stream of processes
+# no denser than _STATE_POLL_SECONDS apart.
+# 把第一次 `runsc state` 推迟到"预计已就绪"的时刻，省掉 2~3 次白起的 runsc 进程
+# （每次 ~3ms）。之前默认关掉，因为当时就绪时刻抖动 19~39ms，推迟可能白等；
+# 启动器改成"写三次 cgroup.procs"之后分布收紧到 16.5~20.3ms，推迟才稳定划算。
+# RAY_SANDBOX_READINESS_WAIT=0 可以关掉。
+_READINESS_WAIT = os.environ.get("RAY_SANDBOX_READINESS_WAIT", "1") != "0"
+# **默认关闭，因为它改变就绪语义**：pid_file 一出现就返回，不再等 `runsc state`
+# 报 running。实测（池内交替采样 n=15）创建 p50 36.7ms → 11.0ms，而且"创建 + 紧接着
+# 第一个 exec"的合计 p50 也从 41.8ms 降到 21.9ms —— 轮询时白起的 `runsc state` 进程
+# （每个 ~3ms）比让 exec 自己去等更贵。风险是 create 返回时沙箱可能还没 running：
+# 紧接着 exec 15/15 成功，但"create 之后立刻查状态/健康检查"会看到未就绪。
+# 只有接受这个语义变化时才打开。
+_EARLY_READY = os.environ.get("RAY_SANDBOX_EARLY_READY") == "1"
+_STATE_POLL_MIN_SECONDS = 0.002
+_STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
+
+# `runsc state` is a Go process: 5.2 ms median here, more than a tenth of a hot
+# create. Eight concurrent creates of one image spawned 22 of them per second
+# for a handful of containers -- the same answer asked separately by every
+# waiting create. `runsc list --format json` answers for *every* container
+# under the same root in one spawn (8.8 ms for 21 containers), so a create that
+# finds others waiting joins one list instead of spawning its own state.
+#
+# A lone create keeps the cheaper single `state`: list is slower than state, so
+# batching would only lose there. The grace period is how a create finds out
+# which case it is in: it takes the batch role, waits _STATE_BATCH_GRACE_SECONDS
+# for company, and runs `state` alone if none shows up.
+_STATE_CACHE_SECONDS = 0.004
+_STATE_BATCH_GRACE = 0.0006
+_STATE_RESULT_CACHE: Dict[Any, Tuple[float, Dict[str, str]]] = {}
+_STATE_INFLIGHT: Dict[Any, threading.Event] = {}
+_STATE_WAITERS: Dict[Any, int] = {}
+_STATE_LOCK = threading.Lock()
 
 # network="public" gives each sandbox a private user+network namespace pair
 # bridged by slirp4netns user-mode networking, the rootless-container shape:
@@ -236,6 +277,107 @@ class _RestoreImage(NamedTuple):
     background: bool = False
     # Read the image with O_DIRECT.
     direct: bool = False
+
+
+def _query_container_status(
+    base_args: List[str],
+    sandbox_id: str,
+    timeout: float,
+    poll_delay: float,
+) -> Optional[str]:
+    """Return the container's runsc status, or None if runsc has none yet.
+
+    Every waiting create used to spawn its own `runsc state`. They all ask the
+    same Go process family the same question about containers under one root,
+    so concurrent askers share a single `runsc list --format json` instead
+    (one spawn, every container). A create with no company keeps the cheaper
+    single `state` spawn.
+
+    Results are cached for _STATE_CACHE_SECONDS so a poll loop does not spawn
+    once per millisecond while the container is still booting.
+    """
+    key = tuple(base_args)
+    now = time.monotonic()
+    with _STATE_LOCK:
+        cached = _STATE_RESULT_CACHE.get(key)
+        if cached is not None and now - cached[0] <= _STATE_CACHE_SECONDS:
+            return cached[1].get(sandbox_id)
+        inflight = _STATE_INFLIGHT.get(key)
+        if inflight is not None:
+            _STATE_WAITERS[key] = _STATE_WAITERS.get(key, 0) + 1
+    if inflight is not None:
+        # Someone is already asking: wait for their answer instead of spawning.
+        inflight.wait(timeout=min(0.05, max(poll_delay, 0.005)))
+        with _STATE_LOCK:
+            _STATE_WAITERS[key] = max(0, _STATE_WAITERS.get(key, 1) - 1)
+            cached = _STATE_RESULT_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] <= _STATE_CACHE_SECONDS:
+            return cached[1].get(sandbox_id)
+        return None
+
+    event = threading.Event()
+    with _STATE_LOCK:
+        _STATE_INFLIGHT[key] = event
+        _STATE_WAITERS[key] = 0
+    try:
+        # Give a burst of concurrent creates a moment to show up: on its own a
+        # create pays _STATE_BATCH_GRACE to find out it is alone, which is far
+        # less than a wasted `list` costs when eight creates are polling.
+        if _STATE_BATCH_GRACE > 0:
+            time.sleep(_STATE_BATCH_GRACE)
+        with _STATE_LOCK:
+            company = _STATE_WAITERS.get(key, 0)
+        statuses: Dict[str, str] = {}
+        # `batch_ok` 记录"这批答案本身可信"，和"答案里恰好没有这个容器"是两件事：
+        # 前者失败时必须回落到单查，否则这一轮等于什么都没问 —— 并发场景下批量查询
+        # 偶发失败会让 create 一路空转到超时（实测 30 s 后 SandboxTimeoutError）。
+        batch_ok = False
+        try:
+            if company:
+                listed = subprocess.run(
+                    base_args + ["list", "--format", "json"],
+                    capture_output=True,
+                    text=True,
+                    timeout=max(1.0, timeout),
+                    env=runsc_env(),
+                )
+                if listed.returncode == 0:
+                    try:
+                        for item in json.loads(listed.stdout or "[]"):
+                            if isinstance(item, dict) and "id" in item:
+                                statuses[str(item["id"])] = str(item.get("status"))
+                        batch_ok = True
+                    except ValueError:
+                        batch_ok = False
+        except subprocess.TimeoutExpired:
+            batch_ok = False
+        if not batch_ok:
+            # Single query: either nobody to share with (a lone create is
+            # cheaper with `state`), or the shared query itself failed.
+            single = subprocess.run(
+                base_args + ["state", sandbox_id],
+                capture_output=True,
+                text=True,
+                timeout=max(1.0, timeout),
+                env=runsc_env(),
+            )
+            if single.returncode == 0:
+                try:
+                    payload = json.loads(single.stdout or "{}")
+                except ValueError:
+                    payload = {}
+                if isinstance(payload, dict) and payload.get("status"):
+                    statuses[sandbox_id] = str(payload["status"])
+        with _STATE_LOCK:
+            _STATE_RESULT_CACHE[key] = (time.monotonic(), statuses)
+        return statuses.get(sandbox_id)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        with _STATE_LOCK:
+            _STATE_INFLIGHT.pop(key, None)
+            _STATE_WAITERS.pop(key, None)
+        event.set()
 
 
 @functools.lru_cache(maxsize=None)
@@ -567,9 +709,16 @@ def _release_cgroup(sandbox_id: str, cgroup: Optional[SandboxCgroup]) -> bool:
 class GVisorSandboxBackend(BaseSandboxBackend):
     """gVisor sandbox backend running a single persistent container instance per sandbox locally via runsc."""
 
-    def __init__(self, image_manager: Optional[BaseImageManager] = None):
+    def __init__(self, image_manager: Optional[BaseImageManager] = None,
+                 early_ready: bool = False):
+        # early_ready：pid_file 出现即返回，不再等 state=running。默认关（见
+        # _EARLY_READY 的说明）；环境变量是给"改不了构造参数"的场景留的。
+        self._early_ready = early_ready or _EARLY_READY
         super().__init__(image_manager=image_manager)
         self._sandbox_metadata: Dict[str, Dict] = {}
+        # 最近几次 create 从起 runsc 到 state=running 的耗时（秒），用来决定
+        # 下一次"第一次问 state"该等到什么时候。见 _note_readiness。
+        self._readiness_samples: List[float] = []
         # The node's default resolvers (RAY_SANDBOX_DEFAULT_DNS) that a
         # sandbox of this backend has reached.
         self._reachable_node_dns: Set[Tuple[str, ...]] = set()
@@ -1026,10 +1175,17 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         pid_file = os.path.join(root_dir, _PID_FILE)
         action = "restore" if restore is not None else "start"
         # A restore is expected to come up in milliseconds, so once its pid
-        # file exists, poll `runsc state` as often as for the file itself.
-        state_poll_seconds = (
+        # file exists, poll `runsc state` as often as for the file itself. A
+        # start begins at _STATE_POLL_MIN_SECONDS and backs off from there
+        # once _STATE_POLLS_AT_MIN checks have gone by without it.
+        state_poll_min = (
+            _START_POLL_SECONDS if restore is not None else _STATE_POLL_MIN_SECONDS
+        )
+        state_poll_max = (
             _START_POLL_SECONDS if restore is not None else _STATE_POLL_SECONDS
         )
+        state_delay = state_poll_min
+        state_polls = 0
 
         def stderr_text() -> str:
             stderr_file.seek(0)
@@ -1043,29 +1199,46 @@ class GVisorSandboxBackend(BaseSandboxBackend):
                     )
 
                 delay = _START_POLL_SECONDS
-                res = None
                 if os.path.exists(pid_file):
-                    state_args = self._runsc_base_args(config) + ["state", sandbox_id]
-                    try:
-                        # A wedged runsc mustn't hold the create past its
-                        # deadline, which the check below then enforces.
-                        res = subprocess.run(
-                            state_args,
-                            capture_output=True,
-                            text=True,
-                            timeout=max(1.0, timeout - (time.time() - start_time)),
-                            env=runsc_env(),
-                        )
-                    except subprocess.TimeoutExpired:
-                        res = None
-                    delay = state_poll_seconds
-                if res is not None and res.returncode == 0:
-                    try:
-                        state_data = json.loads(res.stdout)
-                    except ValueError:
-                        state_data = {}
-                    status = state_data.get("status")
+                    if self._early_ready and restore is None:
+                        # pid_file 出现即视为就绪：runsc 已经把容器进程建起来了，
+                        # 剩下的等待交给调用方的第一个 exec（它等得比我们轮询便宜）。
+                        if cgroup is not None:
+                            try:
+                                cgroup.verify(proc.pid)
+                            except Exception as err:
+                                raise SandboxCreationError(
+                                    f"Sandbox resource verification failed: {err}"
+                                ) from err
+                        break
+                    asked_at = time.time() - start_time
+                    if state_polls == 0 and restore is None:
+                        # 第一次问之前：等到"最近最快的那次 create 已经 running"
+                        # 的时刻。每次问要起一个 2.7ms 的 runsc 进程，提前问只是
+                        # 白起进程（实测 4ms 出 pid_file、15.5ms 才 running）。
+                        wait = self._readiness_wait(time.time() - start_time)
+                        if wait > 0:
+                            time.sleep(
+                                min(wait, max(0.0, timeout - (time.time() - start_time)))
+                            )
+                    # A wedged runsc mustn't hold the create past its deadline,
+                    # which the check below then enforces. Concurrent creates
+                    # share one `runsc list` instead of one `state` each.
+                    status = _query_container_status(
+                        self._runsc_base_args(config),
+                        sandbox_id,
+                        timeout=max(1.0, timeout - (time.time() - start_time)),
+                        poll_delay=state_delay,
+                    )
+                    delay = state_delay
+                    state_polls += 1
+                    if state_polls >= _STATE_POLLS_AT_MIN:
+                        state_delay = min(state_delay * 2, state_poll_max)
                     if status == "running":
+                        if restore is None:
+                            # 记"开始问"的时刻：问本身要 ~3ms，等得越久记的越晚，
+                            # 目标会跟着等待一起往后涨（实测把 p50 从 41ms 推到 108ms）。
+                            self._note_readiness(asked_at)
                         if cgroup is not None:
                             try:
                                 cgroup.verify(proc.pid)
@@ -2194,6 +2367,42 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         if os.path.isfile(saved_hosts):
             shutil.copy2(saved_hosts, os.path.join(root_dir, "hosts"))
         return image_dir, container_cwd, rootfs_overlay
+
+    _READINESS_WINDOW = 8
+
+    def _note_readiness(self, observed: float) -> None:
+        """Remember how long a create took to reach 'running'.
+
+        Only the fast end of the window is used (see _readiness_wait): sleeping
+        past the real moment costs latency, asking early only costs one spawn.
+        """
+        samples = self._readiness_samples
+        samples.append(observed)
+        if len(samples) > self._READINESS_WINDOW:
+            del samples[0]
+
+    def _readiness_wait(self, elapsed: float) -> float:
+        """How long to wait before the first `runsc state` of a create.
+
+        A create reaches 'running' ~15.5 ms after `runsc run` is spawned
+        (measured: pid_file at 4.0 ms, running at 15.5 ms), and every
+        observation costs a ~3 ms `runsc state` spawn. Asking before the
+        container can physically be running only burns spawns: the old loop
+        asked 3-5 times per create.
+
+        The target is the *minimum* of recent observations, so a slow create is
+        never waited past — it just falls back to polling. Two guards keep the
+        estimate from inflating itself: a sample is the moment the question was
+        *asked* (waiting longer must not push the target later), and the wait
+        never exceeds 95% of the target (one slow outlier can't pin it).
+        """
+        if not _READINESS_WAIT:
+            return 0.0
+        samples = self._readiness_samples
+        if len(samples) < 3:
+            return 0.0
+        target = min(samples)
+        return max(0.0, min(target - elapsed, 0.95 * target))
 
     def _runsc_base_args(self, config: SandboxConfig) -> List[str]:
         """Build the runsc global flags shared by run/exec/kill/delete."""

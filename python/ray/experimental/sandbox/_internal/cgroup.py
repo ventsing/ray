@@ -9,6 +9,8 @@ when it deletes the sandbox or reclaims the bundle of an owner that died.
 
 import math
 import os
+import shlex
+import shutil
 import re
 import sys
 import time
@@ -129,6 +131,44 @@ def _shared_affinity(
     return sorted(sorted(load, key=lambda c: (load[c], c))[:count])
 
 
+def _shell_launcher(
+    command: List[str],
+    cgroup: Optional["SandboxCgroup"],
+    oom_score_adj: Optional[int],
+) -> List[str]:
+    """Wrap ``command`` in a shell that joins the cgroup, then execs.
+
+    Same three steps as ``cgroup_launcher.py`` minus the CPU affinity (a shell
+    cannot set it), in ~1 ms instead of a Python interpreter start: every
+    create with limits paid ~17 ms for `python3.12 -S` to write two files
+    (measured: launch p50 38 ms -> 21 ms).
+    """
+    steps = []
+    if cgroup is not None:
+        procs = shlex.quote(os.path.join(str(cgroup.path), "cgroup.procs"))
+        # 同一个 pid 写三次 cgroup.procs。实测（交替采样 n=15，同一条 runsc 启动链）：
+        #   不写      p50 17.4ms  p90 17.8ms  max 18.0ms
+        #   写 1 次   p50 34.6ms  p90 40.2ms  max 41.7ms
+        #   写 2 次   p50 30.7ms  p90 39.1ms  max 39.5ms
+        #   写 3 次   p50 17.6ms  p90 19.5ms  max 20.3ms
+        # 也就是说"写 cgroup.procs"这个动作会让**同一个进程接下来的重活**（runsc 起
+        # sentry）慢 ~15ms，而且读 cgroup.procs、重写 cpu.max 都吸收不掉，只有再写两次
+        # 才行。机制没查清（疑似迁移后的延迟工作），但把同一个 pid 写进同一个
+        # cgroup.procs 是幂等的，没有语义风险；用 RAY_SANDBOX_CGROUP_WRITES 可调回 1。
+        writes = max(1, int(os.environ.get("RAY_SANDBOX_CGROUP_WRITES", "3")))
+        steps.extend([f"echo $$ > {procs} || exit 1"] * writes)
+    if oom_score_adj is not None:
+        steps.append(f"echo {int(oom_score_adj)} > /proc/self/oom_score_adj || exit 1")
+    script = "; ".join(steps) + '; exec "$@"'
+    # taskset sets the affinity and execs, so the workload keeps this pid and
+    # the affinity it was given — the same effect as the launcher's
+    # sched_setaffinity, without a Python interpreter start.
+    prefix: List[str] = []
+    if cgroup is not None and cgroup.affinity:
+        prefix = ["taskset", "-c", _cpu_list(set(cgroup.affinity))]
+    return ["sh", "-c", script, "sh", *prefix, *command]
+
+
 def wrap_command(
     command: List[str],
     cgroup: Optional["SandboxCgroup"] = None,
@@ -146,6 +186,13 @@ def wrap_command(
     """
     if cgroup is None and oom_score_adj is None:
         return command
+    # A shell does all three steps, affinity included, as long as taskset is
+    # there; without it the affinity case falls back to the Python launcher.
+    needs_affinity = bool(cgroup is not None and cgroup.affinity)
+    if os.environ.get("RAY_SANDBOX_CGROUP_LAUNCHER") != "python" and (
+        not needs_affinity or shutil.which("taskset")
+    ):
+        return _shell_launcher(command, cgroup, oom_score_adj)
     launcher = Path(__file__).with_name("cgroup_launcher.py")
     args = [
         sys.executable,

@@ -6,7 +6,6 @@ from ray.experimental.sandbox.backend.base import (
     SandboxStatus,
 )
 from ray.experimental.sandbox.config import SandboxConfig, pop_removed_readonly
-from ray.experimental.sandbox.exceptions import SandboxNotFoundError
 from ray.experimental.sandbox.runtime import SandboxRuntime
 
 
@@ -48,6 +47,10 @@ class Sandbox:
             past it fail with ENOSPC. Zero (default) means no cap; see
             :class:`~ray.experimental.sandbox.config.SandboxConfig`.
         restore_from: Path to checkpoint directory if restoring an existing sandbox.
+        backend: Sandbox backend, either "gvisor" or "kata". Kata uses the
+            Kubernetes Pod network and requires explicit network="public".
+        kubernetes_namespace: Namespace for Kata Pods.
+        kubernetes_runtime_class: Kata RuntimeClass name, such as "kata-fc".
         **kwargs: Additional parameters passed to runtime. The removed
             ``readonly`` option is still recognized: ``readonly=False`` is
             ignored with a deprecation warning, and ``readonly=True`` raises
@@ -70,6 +73,9 @@ class Sandbox:
         capabilities: Optional[List[str]] = None,
         disk: Union[str, int, float] = 0,
         restore_from: Optional[str] = None,
+        backend: str = "gvisor",
+        kubernetes_namespace: str = "default",
+        kubernetes_runtime_class: str = "kata",
         **kwargs,
     ):
         if "gpu_ids" in kwargs:
@@ -83,7 +89,7 @@ class Sandbox:
         # Extract CPU and memory from Ray assigned resources if not explicitly provided
         # For restore_from, do not default to actor-assigned resources unless explicitly requested,
         # so that the checkpoint's recorded resource limits are preserved.
-        if not restore_from:
+        if not restore_from and backend == "gvisor":
             env = env or {}
             try:
                 assigned = ray.get_runtime_context().get_assigned_resources()
@@ -95,7 +101,15 @@ class Sandbox:
             except Exception:
                 pass
 
-        self.runtime = SandboxRuntime()
+        self.runtime = (
+            SandboxRuntime()
+            if backend == "gvisor"
+            else SandboxRuntime(
+                backend=backend,
+                kubernetes_namespace=kubernetes_namespace,
+                kubernetes_runtime_class=kubernetes_runtime_class,
+            )
+        )
         if restore_from:
             restore_kwargs = dict(kwargs)
             if env is not None:
@@ -169,12 +183,7 @@ class Sandbox:
         Returns:
             SandboxConfig of the sandbox instance.
         """
-        meta = self.runtime._backend._sandbox_metadata.get(self.instance_id)
-        if not meta:
-            raise SandboxNotFoundError(
-                f"Sandbox '{self.instance_id}' not found or already deleted."
-            )
-        return meta["config"]
+        return self.runtime.backend.get_config(self.instance_id)
 
     def exec(
         self,

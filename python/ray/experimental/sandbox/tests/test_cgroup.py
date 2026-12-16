@@ -3,6 +3,7 @@
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -193,6 +194,9 @@ def test_launcher_sets_oom_priority_before_exec(
     score = tmp_path / "oom_score_adj"
     score.write_text("-1000")
     (tmp_path / "cgroup.procs").write_text("")
+    # 这两个测试直接驱动 cgroup_launcher.main()，所以显式要求 Python 启动器；
+    # 默认路径现在是一个 shell（见 test_shell_launcher_joins_the_cgroup）。
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_LAUNCHER", "python")
     group = cgroup.SandboxCgroup(tmp_path, {}, [0, 1]) if limited else None
     command = cgroup.wrap_command(["workload"], group, oom_score_adj=0)
     original_open = open
@@ -223,6 +227,7 @@ def test_launcher_sets_oom_priority_before_exec(
 def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_LAUNCHER", "python")
     command = cgroup.wrap_command(["workload"], oom_score_adj=0)
     execute = Mock()
     monkeypatch.setattr(sys, "argv", command[2:])
@@ -233,6 +238,64 @@ def test_launcher_does_not_execute_if_oom_priority_cannot_be_set(
     with pytest.raises(PermissionError, match="OOM priority denied"):
         cgroup_launcher.main()
     execute.assert_not_called()
+
+
+def test_shell_launcher_joins_the_cgroup_and_execs(tmp_path: Path) -> None:
+    """默认启动器是 shell：进 cgroup、设 oom、exec，代价约 1ms（原来一次 Python 启动）。"""
+    (tmp_path / "cgroup.procs").write_text("")
+    group = cgroup.SandboxCgroup(tmp_path, {}, [])
+    command = cgroup.wrap_command(
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.getpid(), open('/proc/self/oom_score_adj').read().strip())",
+        ],
+        group,
+        oom_score_adj=1000,
+    )
+    assert command[0] == "sh", command
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    pid, score = result.stdout.split()
+    assert score == "1000"
+    # exec 保持了同一个 pid，所以 cgroup.procs 里写的就是工作负载自己。
+    assert (tmp_path / "cgroup.procs").read_text().strip() == pid
+
+
+def test_shell_launcher_sets_affinity_with_taskset(tmp_path: Path) -> None:
+    """有亲和性时用 taskset（没有 taskset 才回落 Python 启动器）。"""
+    if shutil.which("taskset") is None:
+        pytest.skip("taskset is not installed")
+    group = cgroup.SandboxCgroup(tmp_path, {}, [0, 1])
+    command = cgroup.wrap_command(["workload"], group)
+    assert command[0] == "sh"
+    assert command[4:7] == ["taskset", "-c", "0,1"], command
+    result = subprocess.run(
+        [*command[:4], sys.executable, "-c",
+         "import os; print(sorted(os.sched_getaffinity(0)))"],
+        capture_output=True, text=True, check=True,
+    )
+    assert result.stdout.strip() in ("[0, 1]", "[0]", "[1]")
+
+
+def test_shell_launcher_writes_cgroup_procs_three_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写三次是实测出来的（写一次会让后续 runsc 启动慢 ~15ms），可用环境变量调回。"""
+    group = cgroup.SandboxCgroup(tmp_path, {}, [])
+    script = cgroup.wrap_command(["workload"], group)[2]
+    assert script.count("cgroup.procs") == 3, script
+    monkeypatch.setenv("RAY_SANDBOX_CGROUP_WRITES", "1")
+    assert cgroup.wrap_command(["workload"], group)[2].count("cgroup.procs") == 1
+
+
+def test_shell_launcher_refuses_to_exec_when_the_cgroup_is_unwritable(
+    tmp_path: Path,
+) -> None:
+    group = cgroup.SandboxCgroup(tmp_path / "missing", {}, [])
+    command = cgroup.wrap_command([sys.executable, "-c", "print('ran')"], group)
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "ran" not in result.stdout
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Needs Linux OOM scores")

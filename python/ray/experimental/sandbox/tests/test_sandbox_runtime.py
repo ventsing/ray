@@ -246,6 +246,39 @@ def test_gvisor_exec_binary_output(tmp_path, monkeypatch, combine_output: bool) 
         assert result.stderr == "err\ufffd"
 
 
+@pytest.mark.parametrize("guest_started", [False, True])
+def test_gvisor_early_ready_retries_only_before_guest_starts(
+    tmp_path, monkeypatch, guest_started
+):
+    backend = _fake_running_backend(tmp_path)
+    backend._early_ready = True
+    diagnostic = (
+        b'executing processes for container: executing command in sandbox: '
+        b'container "sandbox" not started\n'
+    )
+    attempts = []
+
+    def popen(args, **kwargs):
+        attempts.append(args)
+        proc = Mock()
+        if len(attempts) == 1:
+            if guest_started:
+                pid_file = args[args.index("-internal-pid-file") + 1]
+                with open(pid_file, "w", encoding="utf-8") as file:
+                    file.write("37")
+            proc.returncode = 128
+            proc.communicate.return_value = (b"", diagnostic)
+        else:
+            proc.returncode = 0
+            proc.communicate.return_value = (b"ready", b"")
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    reply = backend.exec_command("sandbox", ["test-command"], timeout=1)
+    assert len(attempts) == (1 if guest_started else 2)
+    assert reply.exit_code == (128 if guest_started else 0)
+
+
 @pytest.mark.parametrize("combine_output", [False, True])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_runtime_exec_forwards_combine_output(

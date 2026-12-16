@@ -142,13 +142,13 @@ _START_POLL_SECONDS = 0.002
 # 启动器改成"写三次 cgroup.procs"之后分布收紧到 16.5~20.3ms，推迟才稳定划算。
 # RAY_SANDBOX_READINESS_WAIT=0 可以关掉。
 _READINESS_WAIT = os.environ.get("RAY_SANDBOX_READINESS_WAIT", "1") != "0"
-# **默认关闭，因为它改变就绪语义**：pid_file 一出现就返回，不再等 `runsc state`
+# 默认开启：pid_file 一出现就返回，不再等 `runsc state`
 # 报 running。实测（池内交替采样 n=15）创建 p50 36.7ms → 11.0ms，而且"创建 + 紧接着
 # 第一个 exec"的合计 p50 也从 41.8ms 降到 21.9ms —— 轮询时白起的 `runsc state` 进程
 # （每个 ~3ms）比让 exec 自己去等更贵。风险是 create 返回时沙箱可能还没 running：
 # 紧接着 exec 15/15 成功，但"create 之后立刻查状态/健康检查"会看到未就绪。
-# 只有接受这个语义变化时才打开。
-_EARLY_READY = os.environ.get("RAY_SANDBOX_EARLY_READY") == "1"
+# RAY_SANDBOX_EARLY_READY=0 恢复等待 running 的行为。
+_EARLY_READY = os.environ.get("RAY_SANDBOX_EARLY_READY", "1") == "1"
 _STATE_POLL_MIN_SECONDS = 0.002
 _STATE_POLLS_AT_MIN = 8
 _STATE_POLL_SECONDS = 0.05
@@ -711,8 +711,7 @@ class GVisorSandboxBackend(BaseSandboxBackend):
 
     def __init__(self, image_manager: Optional[BaseImageManager] = None,
                  early_ready: bool = False):
-        # early_ready：pid_file 出现即返回，不再等 state=running。默认关（见
-        # _EARLY_READY 的说明）；环境变量是给"改不了构造参数"的场景留的。
+        # early_ready 可强制启用提前返回，默认行为由 _EARLY_READY 决定。
         self._early_ready = early_ready or _EARLY_READY
         super().__init__(image_manager=image_manager)
         self._sandbox_metadata: Dict[str, Dict] = {}
@@ -1585,35 +1584,55 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             exec_shell = shell or config.shell
             runsc_args.extend([sandbox_id, exec_shell, "-c", command])
 
-        start_time = time.time()
+        start_time = time.monotonic()
+        exec_deadline = None if timeout is None else start_time + timeout
+        startup_deadline = start_time + config.timeout_seconds
         runsc_args = self._wrap_workload(meta, runsc_args)
 
         try:
-            proc = subprocess.Popen(
-                runsc_args,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
-                env=runsc_env(),
-            )
-            try:
-                stdout, stderr = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired as err:
-                # Killing `runsc exec` alone leaves the command running in the
-                # sandbox, with its output pipes open until it exits.
-                self._kill_exec(config, sandbox_id, pid_file)
-                proc.kill()
+            while True:
+                proc = subprocess.Popen(
+                    runsc_args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT if combine_output else subprocess.PIPE,
+                    env=runsc_env(),
+                )
                 try:
-                    proc.communicate(timeout=_EXEC_KILL_GRACE_SECONDS)
-                except subprocess.TimeoutExpired:
-                    # A process that escaped the kill still holds the pipes.
-                    proc.stdout.close()
-                    if proc.stderr is not None:
-                        proc.stderr.close()
-                    proc.wait()
-                raise SandboxTimeoutError(
-                    f"gVisor exec command timed out after {timeout} seconds."
-                ) from err
+                    remaining = (
+                        None if exec_deadline is None
+                        else max(0, exec_deadline - time.monotonic())
+                    )
+                    stdout, stderr = proc.communicate(timeout=remaining)
+                except subprocess.TimeoutExpired as err:
+                    # Killing `runsc exec` alone leaves the command running in the
+                    # sandbox, with its output pipes open until it exits.
+                    self._kill_exec(config, sandbox_id, pid_file)
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=_EXEC_KILL_GRACE_SECONDS)
+                    except subprocess.TimeoutExpired:
+                        # A process that escaped the kill still holds the pipes.
+                        proc.stdout.close()
+                        if proc.stderr is not None:
+                            proc.stderr.close()
+                        proc.wait()
+                    raise SandboxTimeoutError(
+                        f"gVisor exec command timed out after {timeout} seconds."
+                    ) from err
+                diagnostic = stdout if combine_output else stderr
+                if not self._exec_rejected_before_start(
+                    sandbox_id, pid_file, proc.returncode, diagnostic
+                ):
+                    break
+                now = time.monotonic()
+                if now >= startup_deadline:
+                    break
+                if exec_deadline is not None and now >= exec_deadline:
+                    raise SandboxTimeoutError(
+                        f"gVisor exec command timed out after {timeout} seconds."
+                    )
+                time.sleep(_START_POLL_SECONDS)
         except SandboxTimeoutError:
             raise
         except Exception as err:
@@ -1630,8 +1649,19 @@ class GVisorSandboxBackend(BaseSandboxBackend):
             exit_code=proc.returncode,
             stdout="" if combine_output else stdout.decode("utf-8", errors="replace"),
             stderr="" if combine_output else stderr.decode("utf-8", errors="replace"),
-            duration_seconds=time.time() - start_time,
+            duration_seconds=time.monotonic() - start_time,
             output=stdout if combine_output else None,
+        )
+
+    def _exec_rejected_before_start(self, sandbox_id, pid_file, returncode, diagnostic):
+        # A command that acquired a PID may have modified the guest.
+        return (
+            self._early_ready
+            and returncode == 128
+            and bool(diagnostic)
+            and diagnostic.startswith(b"executing processes for container:")
+            and diagnostic.rstrip().endswith(f'container "{sandbox_id}" not started'.encode())
+            and not os.path.exists(pid_file)
         )
 
     def _kill_exec(self, config: SandboxConfig, sandbox_id: str, pid_file: str) -> None:
@@ -1740,40 +1770,47 @@ class GVisorSandboxBackend(BaseSandboxBackend):
         self, sandbox_id: str, meta: Dict, command: List[str], content: bytes
     ) -> Tuple[int, bytes]:
         """Run a sandbox command with content on stdin; return status and stderr."""
-        config: SandboxConfig = meta["config"]
-        runsc_args = self._runsc_base_args(config)
-        runsc_args.extend(["exec", "-cwd", meta["cwd"], sandbox_id, *command])
-        runsc_args = self._wrap_workload(meta, runsc_args)
+        returncode, _, stderr = self._exec_file_command(sandbox_id, meta, command, content)
+        return returncode, stderr
 
-        proc = subprocess.Popen(
-            runsc_args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=runsc_env(),
-        )
-        _, stderr = proc.communicate(input=content)
-        return proc.returncode, stderr
+    def _exec_file_command(self, sandbox_id, meta, command, content=None):
+        config: SandboxConfig = meta["config"]
+        pid_file = os.path.join(meta["root_dir"], f".exec-{uuid.uuid4().hex}.pid")
+        runsc_args = self._runsc_base_args(config)
+        runsc_args.extend([
+            "exec", "-internal-pid-file", pid_file, "-cwd", meta["cwd"], sandbox_id, *command
+        ])
+        runsc_args = self._wrap_workload(meta, runsc_args)
+        writing = content is not None
+        deadline = time.monotonic() + config.timeout_seconds
+        try:
+            while True:
+                proc = subprocess.Popen(
+                    runsc_args,
+                    stdin=subprocess.PIPE if writing else subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL if writing else subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=runsc_env(),
+                )
+                stdout, stderr = proc.communicate(input=content) if writing else proc.communicate()
+                if not self._exec_rejected_before_start(
+                    sandbox_id, pid_file, proc.returncode, stderr
+                ) or time.monotonic() >= deadline:
+                    return proc.returncode, stdout, stderr
+                time.sleep(_START_POLL_SECONDS)
+        finally:
+            try:
+                os.remove(pid_file)
+            except FileNotFoundError:
+                pass
 
     def read_file(self, sandbox_id: str, path: str) -> bytes:
         """Read binary content from a file inside the local gVisor sandbox directory."""
         meta = self._get_metadata_or_raise(sandbox_id)
-        config: SandboxConfig = meta["config"]
-
-        runsc_args = self._runsc_base_args(config)
-        exec_cwd = meta["cwd"]
-        runsc_args.extend(["exec", "-cwd", exec_cwd, sandbox_id, "cat", "--", path])
-        runsc_args = self._wrap_workload(meta, runsc_args)
-
-        proc = subprocess.Popen(
-            runsc_args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=runsc_env(),
+        returncode, stdout, stderr = self._exec_file_command(
+            sandbox_id, meta, ["cat", "--", path]
         )
-        stdout, stderr = proc.communicate()
-        if proc.returncode != 0:
+        if returncode != 0:
             err = stderr.decode("utf-8", errors="replace")
             raise SandboxError(
                 f"File not found or read error '{path}' inside sandbox '{sandbox_id}': {err}"

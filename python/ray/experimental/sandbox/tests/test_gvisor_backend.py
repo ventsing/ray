@@ -250,6 +250,7 @@ def test_gvisor_backend_invalid_image():
 def test_create_times_out_when_runsc_state_hangs(monkeypatch):
     """A `runsc state` call that never returns can't hold a create past its
     deadline: the create times out as it would for a slow boot."""
+    monkeypatch.setattr("ray.experimental.sandbox.backend.gvisor._EARLY_READY", False)
     real_run = subprocess.run
 
     def run(args, *rest, **kwargs):

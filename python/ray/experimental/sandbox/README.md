@@ -29,6 +29,39 @@ Ray 调用方 → 长驻 SandboxPool Actor → 多个 gVisor 沙箱
 - **集群外执行。** 如果集群无法提供 cgroup v2 委派，或混部影响推理 SLO，把执行器放到具备条件的独立节点或外部集群。通过独立服务接口提交任务和取结果。cgroup 和 gVisor 的要求由执行节点满足，调用方无需 cgroup 写权限。
 - **容量和故障范围。** 每个执行器 cgroup 运行一个池，避免多个池分别为同一预算记账。一个执行器故障会影响它管理的所有沙箱。多个执行器各自维护预算，并通过调度或负载均衡分散请求。
 
+## Kubernetes Kata 后端
+
+在 Ray worker 可访问的 Kubernetes 集群启用名为 `kata` 的 RuntimeClass，并准备符合其调度约束的节点。Ray worker 的 `PATH` 需要有 `kubectl`。可通过 `KUBECONFIG` 或 worker Pod 的服务账号提供 Kubernetes 凭据。调用者在目标命名空间需要有 Pod 的 `create`、`get`、`list`、`watch` 和 `delete` 权限，以及 `pods/exec` 的 `get` 和 `create` 权限。
+
+```python
+from ray.experimental.sandbox import SandboxRuntime
+
+runtime = SandboxRuntime(backend="kata", kubernetes_namespace="default")
+sandbox_id = runtime.create(
+    "ubuntu:24.04",
+    cpu=1,
+    memory="256Mi",
+    network="public",
+    timeout_seconds=90,
+)
+try:
+    print(runtime.exec(sandbox_id, ["uname", "-r"]).stdout)
+finally:
+    runtime.delete(sandbox_id)
+```
+
+默认使用 `kata`。在节点已配置 Firecracker 且集群已注册 `kata-fc` 的环境中，设置 `kubernetes_runtime_class="kata-fc"` 即可让同一套接口创建 Firecracker Pod。此参数接受 `kata` 或以 `kata-` 开头的 RuntimeClass 名称，也适用于 `SandboxPool` 和 `ray.experimental.sandbox.create`。该设置选择现有 RuntimeClass，快照恢复仍需单独接入。
+
+`SandboxPool` 和 `ray.experimental.sandbox.create` 同样接受 `backend="kata"` 和 `kubernetes_namespace`。池的 `create` 调用也需要传入 `network="public"`。Kata 使用普通 Pod 网络，访问范围由集群的 CNI 和 NetworkPolicy 管理。每个沙箱创建一个 Pod，等待 Pod Ready 后交还 ID。镜像需要提供 `/bin/sh`、`sleep` 和 `cat`，使用命令超时还需要支持 `-k` 的 `timeout`。文件读写作用于 Pod 内文件系统。
+
+CPU 和内存请求等于限额。CPU 支持毫核精度，内存采用 CCE 的 256 MiB 至 64 GiB 范围。池按容器请求执行固定预算准入，Kubernetes 调度另外计入 RuntimeClass 的 Pod overhead。Kata 暂未接入宿主目录挂载、GPU 和 gVisor 快照。
+
+### Kata 预热与测速
+
+在 Kata `SandboxPool` 上调用 `prewarm(image, cpu=..., memory=..., network="public")` 创建一个 Ready Pod。后续 `create` 按镜像引用、CPU、内存、工作目录和网络匹配，并查询 Pod 的就绪状态。预热占用同一池的预算，领取后的 Pod 只服务一次租约。调用方负责按需求补充库存，可用 `drain_warm()` 清理空闲库存。
+
+用 `python/ray/experimental/sandbox/probes/bench_kata.py` 对照新建 Pod 和预热领取，`--runtime-class kata-fc` 选择 Firecracker。首条 guest 命令从每次请求开始计时，另报空闲 Pod 的准备耗时。重复用同一镜像测量时，节点可能已经缓存镜像，报告应注明镜像缓存是否已预热。
+
 ## 平台前置条件
 
 | 检查项 | 要求 |

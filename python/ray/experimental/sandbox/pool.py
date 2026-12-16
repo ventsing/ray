@@ -1,9 +1,10 @@
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from ray.experimental.sandbox.backend.base import ExecResult
+from ray.experimental.sandbox.backend.base import ExecResult, SandboxStatus
 from ray.experimental.sandbox.config import parse_memory_bytes
 from ray.experimental.sandbox.exceptions import (
     SandboxCreationError,
@@ -13,9 +14,12 @@ from ray.experimental.sandbox.runtime import SandboxRuntime
 from ray.util.annotations import PublicAPI
 
 
+_WarmSpec = Tuple[str, float, int, Optional[str], str]
+
+
 @PublicAPI(stability="alpha")
 class SandboxPool:
-    """Manage multiple local sandboxes with pressure-aware CPU admission.
+    """Manage multiple sandboxes with CPU and memory admission budgets.
 
     Run one pool as a Ray actor per executor cgroup. The pool admits sandboxes
     above its CPU budget while the enclosing cgroup reports low CPU pressure.
@@ -34,6 +38,11 @@ class SandboxPool:
             pressure. Must be at least 1.
         cpu_pressure_threshold: CPU pressure percentage at which the pool
             stops burst admissions. Uses the PSI `some avg10` value.
+        early_ready: Enable early-ready startup for gVisor.
+        backend: Sandbox backend, "gvisor" or "kata". Kata uses a fixed CPU
+            admission budget because the Kubernetes scheduler places its Pods.
+        kubernetes_namespace: Namespace for Kata Pods.
+        kubernetes_runtime_class: Kata RuntimeClass name, such as "kata-fc".
     """
 
     def __init__(
@@ -45,6 +54,9 @@ class SandboxPool:
         cpu_overcommit_ratio: float = 2.0,
         cpu_pressure_threshold: float = 10.0,
         early_ready: bool = False,
+        backend: str = "gvisor",
+        kubernetes_namespace: str = "default",
+        kubernetes_runtime_class: str = "kata",
     ) -> None:
         if not math.isfinite(cpu_budget) or cpu_budget <= 0:
             raise ValueError("cpu_budget must be finite and positive")
@@ -58,14 +70,25 @@ class SandboxPool:
         if not 0 < cpu_pressure_threshold <= 100:
             raise ValueError("cpu_pressure_threshold must be in (0, 100]")
 
+        self._backend = backend
         self._cpu_budget = cpu_budget
         self._memory_budget = memory_bytes
         self._cpu_pressure_path = Path(cpu_pressure_path)
-        self._cpu_overcommit_ratio = cpu_overcommit_ratio
+        self._cpu_overcommit_ratio = 1.0 if backend == "kata" else cpu_overcommit_ratio
         self._cpu_pressure_threshold = cpu_pressure_threshold
-        self._runtime = SandboxRuntime(early_ready=early_ready)
+        runtime_options = {}
+        if early_ready:
+            runtime_options["early_ready"] = True
+        if backend != "gvisor":
+            runtime_options.update(
+                backend=backend,
+                kubernetes_namespace=kubernetes_namespace,
+                kubernetes_runtime_class=kubernetes_runtime_class,
+            )
+        self._runtime = SandboxRuntime(**runtime_options)
         self._lock = threading.Lock()
         self._allocations: Dict[object, Tuple[float, int]] = {}
+        self._warm: Dict[str, _WarmSpec] = {}
 
     def _has_spare_cpu(self) -> bool:
         try:
@@ -87,8 +110,11 @@ class SandboxPool:
         memory: Union[str, int],
         workdir: Optional[str] = None,
         timeout_seconds: float = 30.0,
+        network: str = "none",
     ) -> str:
-        """Start a rootless, offline sandbox under the pool's budgets.
+        """Start a sandbox under the pool's budgets.
+
+        Kata uses a matching prewarmed Pod when available.
 
         Args:
             image: Container image for the sandbox environment.
@@ -96,6 +122,8 @@ class SandboxPool:
             memory: Positive hard memory limit in bytes or a size string.
             workdir: Working directory inside the sandbox.
             timeout_seconds: Timeout for sandbox creation in seconds.
+            network: Requested network mode. Kata requires "public" and
+                uses the Kubernetes Pod network.
 
         Returns:
             The sandbox instance ID.
@@ -104,12 +132,100 @@ class SandboxPool:
             ValueError: If a sandbox limit is invalid.
             SandboxCreationError: If capacity is unavailable or creation fails.
         """
+        spec = self._spec(image, cpu, memory, workdir, network)
+        if self._backend == "kata":
+            if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+                raise SandboxCreationError("Kata creation timeout must be finite and positive")
+            deadline = time.monotonic() + timeout_seconds
+            instance_id = self._claim_warm(spec, timeout_seconds)
+            if instance_id is not None:
+                return instance_id
+            timeout_seconds = deadline - time.monotonic()
+            if timeout_seconds <= 0:
+                raise SandboxCreationError("Kata creation timed out")
+        return self._create(spec, timeout_seconds)
+
+    def prewarm(
+        self,
+        image: str,
+        *,
+        cpu: float,
+        memory: Union[str, int],
+        workdir: Optional[str] = None,
+        timeout_seconds: float = 30.0,
+        network: str = "none",
+    ) -> str:
+        """Prepare one new Kata Pod that can be claimed by a matching create.
+
+        Ready Pods reserve pool capacity until claimed or drained. Each Pod
+        serves one lease. Call this method again to replenish the idle pool.
+
+        Args:
+            image: Container image for the sandbox environment.
+            cpu: Positive hard CPU limit in cores.
+            memory: Positive hard memory limit in bytes or a size string.
+            workdir: Working directory inside the sandbox.
+            timeout_seconds: Timeout for creating and preparing the Pod.
+            network: Explicit "public" to use the Kubernetes Pod network.
+
+        Returns:
+            The prepared Pod ID, for diagnostics. Use create to claim it.
+
+        Raises:
+            NotImplementedError: The pool is configured for another backend.
+            SandboxCreationError: Capacity is unavailable or creation fails.
+        """
+        if self._backend != "kata":
+            raise NotImplementedError("SandboxPool.prewarm is available for Kata")
+        spec = self._spec(image, cpu, memory, workdir, network)
+        return self._create(spec, timeout_seconds, prewarm=True)
+
+    def drain_warm(self) -> int:
+        """Delete idle prewarmed Pods and return the number deleted.
+
+        Claimed Pods and prewarm calls still in progress are unaffected.
+        """
+        with self._lock:
+            idle = list(self._warm)
+            for instance_id in idle:
+                self._runtime.delete(instance_id)
+                del self._warm[instance_id]
+                del self._allocations[instance_id]
+            return len(idle)
+
+    def _claim_warm(self, spec: _WarmSpec, timeout: float) -> Optional[str]:
+        with self._lock:
+            instance_id = next(
+                (sid for sid, warm_spec in self._warm.items() if warm_spec == spec),
+                None,
+            )
+            if instance_id is None:
+                return None
+            del self._warm[instance_id]
+
+        try:
+            status = self._runtime.backend.get_status(instance_id, timeout=timeout)
+            if status is SandboxStatus.RUNNING:
+                return instance_id
+            self.delete(instance_id)
+        except BaseException:
+            with self._lock:
+                self._warm[instance_id] = spec
+            raise
+        return None
+
+    @staticmethod
+    def _spec(image, cpu, memory, workdir, network) -> _WarmSpec:
         if not math.isfinite(cpu) or cpu <= 0:
             raise ValueError("cpu must be finite and positive")
         memory_bytes = parse_memory_bytes(memory)
         if not memory_bytes or memory_bytes < 0:
             raise ValueError("memory must be positive")
 
+        return image, cpu, memory_bytes, workdir, network
+
+    def _create(self, spec: _WarmSpec, timeout_seconds: float, *, prewarm=False) -> str:
+        image, cpu, memory_bytes, workdir, network = spec
         pending = object()
         with self._lock:
             allocations = self._allocations.values()
@@ -132,6 +248,7 @@ class SandboxPool:
                 memory=memory_bytes,
                 workdir=workdir,
                 timeout_seconds=timeout_seconds,
+                **({"network": network} if network != "none" else {}),
             )
         except BaseException:
             with self._lock:
@@ -139,6 +256,8 @@ class SandboxPool:
             raise
         with self._lock:
             self._allocations[instance_id] = self._allocations.pop(pending)
+            if prewarm:
+                self._warm[instance_id] = spec
         return instance_id
 
     def exec(
@@ -160,7 +279,7 @@ class SandboxPool:
             The command result.
         """
         with self._lock:
-            if instance_id not in self._allocations:
+            if instance_id not in self._allocations or instance_id in self._warm:
                 raise SandboxNotFoundError(instance_id)
         return self._runtime.exec(instance_id, command, timeout=timeout, **kwargs)
 
@@ -171,6 +290,6 @@ class SandboxPool:
             instance_id: Sandbox ID returned by :meth:`create`.
         """
         with self._lock:
-            if instance_id in self._allocations:
+            if instance_id in self._allocations and instance_id not in self._warm:
                 self._runtime.delete(instance_id)
                 del self._allocations[instance_id]

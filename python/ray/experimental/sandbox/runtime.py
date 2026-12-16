@@ -7,10 +7,12 @@ from typing import Callable, Dict, List, Optional, Union
 from ray.experimental.sandbox._internal import image_push
 from ray.experimental.sandbox._internal.cgroup import SandboxCgroupManager
 from ray.experimental.sandbox.backend.base import (
+    BaseSandboxBackend,
     ExecResult,
     SandboxStatus,
 )
 from ray.experimental.sandbox.backend.gvisor import GVisorSandboxBackend
+from ray.experimental.sandbox.backend.kata import KataSandboxBackend
 from ray.experimental.sandbox.config import (
     SandboxConfig,
     parse_memory_bytes,
@@ -23,12 +25,38 @@ from ray.util.annotations import PublicAPI
 
 @PublicAPI(stability="alpha")
 class SandboxRuntime:
-    """Low-level interface for managing local sandbox runtime environments."""
+    """Low-level interface for managing sandbox environments.
 
-    def __init__(self, *, early_ready: bool = False):
+    Args:
+        early_ready: Enable early-ready startup for gVisor.
+        backend: Sandbox runtime backend, either "gvisor" or "kata".
+        kubernetes_namespace: Namespace where the Kata backend manages Pods.
+        kubernetes_runtime_class: Kata RuntimeClass name, such as "kata-fc".
+    """
+
+    def __init__(
+        self,
+        *,
+        early_ready: bool = False,
+        backend: str = "gvisor",
+        kubernetes_namespace: str = "default",
+        kubernetes_runtime_class: str = "kata",
+    ):
         self._image_manager = ImageManager()
-        self._backend = GVisorSandboxBackend(image_manager=self._image_manager,
-                                              early_ready=early_ready)
+        if backend == "gvisor":
+            self._backend = GVisorSandboxBackend(
+                image_manager=self._image_manager, early_ready=early_ready
+            )
+        elif backend == "kata":
+            if early_ready:
+                raise ValueError("Kata requires Pod readiness before delivery")
+            self._backend = KataSandboxBackend(
+                namespace=kubernetes_namespace,
+                image_manager=self._image_manager,
+                runtime_class=kubernetes_runtime_class,
+            )
+        else:
+            raise ValueError(f"Unknown sandbox backend: {backend!r}")
         self._ttl_timers: Dict[str, threading.Timer] = {}
 
     @property
@@ -37,7 +65,7 @@ class SandboxRuntime:
         return self._image_manager
 
     @property
-    def backend(self) -> GVisorSandboxBackend:
+    def backend(self) -> BaseSandboxBackend:
         """The backend instance used by this runtime."""
         return self._backend
 
@@ -50,7 +78,12 @@ class SandboxRuntime:
 
         Returns:
             Extracted image directory path.
+
+        Raises:
+            NotImplementedError: Kubernetes manages image pulls for Kata Pods.
         """
+        if isinstance(self._backend, KataSandboxBackend):
+            raise NotImplementedError("The Kubernetes node pulls the Kata pod image")
         return self._image_manager.pull_image(image, timeout_seconds=timeout_seconds)
 
     def check_resources(
@@ -61,9 +94,13 @@ class SandboxRuntime:
         """Reject unsupported resource limits before downloading an image.
 
         Args:
-            cpu: CPU limit to enforce. Zero means no limit.
-            memory: Memory limit to enforce, such as "512Mi". Zero means no limit.
+            cpu: CPU limit to enforce. Zero means no limit for gVisor.
+            memory: Memory limit to enforce, such as "512Mi". Kata requires a
+                positive CPU limit and memory between 256Mi and 64Gi.
         """
+        if isinstance(self._backend, KataSandboxBackend):
+            self._backend.check_resources(cpu, memory)
+            return
         try:
             config = SandboxConfig(image="resource-preflight", cpu=cpu, memory=memory)
             memory_bytes = parse_memory_bytes(config.memory) or 0
@@ -127,10 +164,11 @@ class SandboxRuntime:
             rootless: If True, run gVisor in rootless mode.
             network: Network mode ("none", "public", "host", "sandbox");
                 see :class:`~ray.experimental.sandbox.config.SandboxConfig`.
-                "public" is the recommended internet-access mode.
+                For Kata, use "public" to opt in to the Pod network. Kubernetes
+                network policies govern access.
             dns: Optional nameserver IPs for the generated /etc/resolv.conf
                 (public resolvers by default for "public").
-            cidr_allowlist: Optional egress allowlist for network="public":
+            cidr_allowlist: gVisor egress allowlist for network="public":
                 only the listed destinations are reachable (plus DNS to
                 the ``dns`` resolvers). None means the public internet,
                 with internal addresses left out as a best effort, and a
@@ -384,7 +422,12 @@ class SandboxRuntime:
 
         Returns:
             The immutable ``registry/repo@sha256:...`` reference.
+
+        Raises:
+            NotImplementedError: Filesystem export is unavailable for Kata Pods.
         """
+        if isinstance(self._backend, KataSandboxBackend):
+            raise NotImplementedError("Kata Pod filesystem export is unavailable")
         cfg = self._backend.get_config(instance_id)
         # Fail before the export, which pauses a running sandbox.
         image_push.validate_commit(cfg.image, image, self._image_manager.images_dir)

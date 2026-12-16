@@ -56,6 +56,10 @@ def create(
     resources: Optional[Dict[str, float]] = None,
     disk: Union[str, int, float] = 0,
     num_gpus: Optional[float] = None,
+    *,
+    backend: str = "gvisor",
+    kubernetes_namespace: str = "default",
+    kubernetes_runtime_class: str = "kata",
     **kwargs,
 ) -> ActorHandle:
     """Create a remote sandbox environment managed by a Ray actor.
@@ -102,6 +106,10 @@ def create(
         num_gpus: Number of GPUs to schedule the sandbox actor with. The
             sandbox gets every GPU Ray assigns the actor, exposed through CDI.
             This is the only way to give a sandbox created here GPUs.
+        backend: Sandbox backend, "gvisor" or "kata". Kata requires explicit
+            ``network="public"`` and Kubernetes schedules the workload resources.
+        kubernetes_namespace: Namespace for Kata Pods.
+        kubernetes_runtime_class: Kata RuntimeClass name, such as "kata-fc".
         **kwargs: Additional options. The removed ``readonly`` option is
             still recognized: ``readonly=False`` is ignored with a
             deprecation warning, and ``readonly=True`` raises a
@@ -121,13 +129,24 @@ def create(
         if key in _RAY_ACTOR_OPTIONS_SCHEMA:
             actor_opts[key] = kwargs.pop(key)
 
-    # Ray actors default to num_cpu=1 if not set
-    if cpu is not None and cpu >= 0:
-        actor_opts["num_cpus"] = cpu
-    if memory is not None:
-        parsed_mem = parse_memory_bytes(memory)
-        if parsed_mem is not None and parsed_mem > 0:
-            actor_opts["memory"] = parsed_mem
+    if backend == "kata":
+        if num_gpus is not None and num_gpus > 0:
+            raise ValueError("Kata does not support GPU sandboxes")
+        actor_opts.setdefault("num_cpus", 0)
+        kwargs.update(
+            backend=backend,
+            kubernetes_namespace=kubernetes_namespace,
+            kubernetes_runtime_class=kubernetes_runtime_class,
+        )
+    elif backend == "gvisor":
+        if cpu is not None and cpu >= 0:
+            actor_opts["num_cpus"] = cpu
+        if memory is not None:
+            parsed_mem = parse_memory_bytes(memory)
+            if parsed_mem is not None and parsed_mem > 0:
+                actor_opts["memory"] = parsed_mem
+    else:
+        raise ValueError(f"Unknown sandbox backend: {backend!r}")
     if num_gpus is not None and num_gpus >= 0:
         actor_opts["num_gpus"] = num_gpus
     if resources:
